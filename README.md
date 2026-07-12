@@ -2,7 +2,7 @@
 
 A standalone [Chess Engine Communication Protocol](https://www.gnu.org/software/xboard/engine-intf.html)
 (CECP / "xboard protocol") engine that plays the shogi variants from **ShogiVar**.
-It reuses ShogiVar's rules + AI (`../backend.c`) unchanged and drives it headlessly
+It reuses ShogiVar's rules + AI (`backend.c`) unchanged and drives it headlessly
 over stdin/stdout, with no GTK, dialogs, or drawing code.
 
 ## Files
@@ -14,7 +14,7 @@ over stdin/stdout, with no GTK, dialogs, or drawing code.
 | `config.h`    | minimal `config.h` (`DATADIR`) so `backend.c` builds without autotools |
 | `build.bat` / `Makefile` | MSVC / gcc build |
 
-The engine links against `../backend.c` and `../common.h`. The **only** change to the
+The engine links against `backend.c` and `common.h`. The **only** change to the
 shared backend is a behaviour-preserving split of `CompMain()` into `GenCompMoves()`
 (generate the legal-move list) and `MakeBestMove()` (play `CompLegal[BestMove]` down the
 identical apply path the computer player uses); `CompMain()` itself is unchanged, so the
@@ -57,7 +57,26 @@ move c1c2
 ```
 
 The engine also understands a non-protocol `moves` command that prints the legal-move list
-for the side to move (handy for debugging; a real GUI never sends it).
+for the side to move (handy for debugging; a real GUI never sends it). If the side to move
+may pass, `moves` lists `@@@@` alongside the piece moves.
+
+### The null move (`@@@@`) — passing
+
+CECP encodes a pass as `@@@@`. In the six large variants (chu, dai, tenjiku, daidai, maka,
+tai) a player may pass, but only via a **lion-powered piece** (Lion, Horned Falcon, Soaring
+Eagle, Teaching King): historically the piece steps to an adjacent square and straight back
+(*jitto*), leaving the position unchanged. ShogiVar already implements exactly this — its GUI
+lets you pass by double-clicking such a piece — so the engine routes `@@@@` through the same
+`LionIgui()` path. Consequences that follow from the rule, all covered by `test_nullmove.sh`:
+
+- Passing is **rejected in the other 11 variants** (and whenever the side to move has no
+  lion-powered piece left): `Illegal move (Black has no Lion-powered piece to pass with)`.
+  The gate is the piece data, not a hardcoded variant list.
+- You **cannot pass out of check** in chu/dai/daidai (`Illegal move (passing would leave
+  your King in check)`); tenjiku/maka/tai permit it, matching ShogiVar's own king-capture
+  rule for those three. A rejected pass leaves the position and side-to-move untouched.
+- The engine will **emit `move @@@@`** when it has no ordinary move but can still pass.
+- A pass does not promote the lion even if it sits in the promotion zone.
 
 ### Illegal-move diagnostics
 
@@ -79,6 +98,14 @@ Causes distinguished: off-board square, empty from-square, wrong-colour piece, c
 your own piece, a destination the piece cannot reach (with its actual legal targets listed),
 promotion required / forbidden, and for drops: unknown piece letter, piece not in hand, or an
 occupied target. Reason text is kept free of `(`, `)` and `:` so the line stays parseable.
+
+### Game result
+
+The engine emits a CECP result line (`1-0`/`0-1` with a `{reason}`) when the game ends,
+whether its own move or the opponent's delivered the mate. This matters for the latter case:
+when a user move checkmates the engine (or captures its King in Tenjiku/Maka/Tai), the backend
+sets game-over and it becomes the engine's turn with no move to make; the engine announces the
+loss rather than going silent and leaving the GUI waiting.
 
 ## Variant support
 
@@ -104,9 +131,6 @@ advertised in the `feature variants=` line. Names are the caller's requested tok
 | `daidai`          | DaiDai   | 17×17 | |
 | `maka`            | Maka     | 19×19 | Maka Dai Dai; emperor |
 | `tai`             | Tai      | 25×25 | emperor teleport |
-
-**Euro Shogi (`8x8+5_shogi`) is not available** — ShogiVar has no 8×8 Euro variant (no data
-file, no rules in `backend.c`).
 
 Move-encoding completeness (the `enc` field in the variant table):
 

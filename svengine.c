@@ -46,10 +46,21 @@ extern INT ShowLast, Eval, Notate, Timing, AutoPromote, SeeMove, Level;
 extern INT WhiteKing, BlackKing;
 extern INT CapRef[2 * 30];
 extern INT InHand[2 * 30];
+extern INT NoPro, Taken, Dropped, TeachVer, TurnCount;
+extern STRING CMoveSTR;
+
+/* backend.c history arrays Score/ShortScore/Captures are all [4001], indexed by TurnCount,
+ * which NextTurn2() bumps once per ply (backend.c:3669); LionIgui writes ShortScore[TurnCount+1]
+ * (backend.c:3036). A pass is the only move that advances TurnCount with zero board progress,
+ * so a bare "@@@@" loop from a peer would reach the bound and overflow. Refuse a pass while
+ * within this margin of the end. (A 4000-ply *real* game hits the same backend ceiling; that is
+ * a pre-existing backend limit, out of scope here -- we only stop the trivially loopable case.) */
+#define HISTORY_MAX 4000
 
 extern void GenCompMoves(void);
 extern void MakeBestMove(void);
 extern void CompMain(void);
+extern void LionIgui(void);
 extern void SetKings(void);
 extern void SetDifficulty(void);
 extern void NullFrontInit(void);
@@ -207,6 +218,14 @@ static void buildCache(void)
     int k;
     LionPiece = -1;
     SeeMove = 1;                 /* REQUIRED: Lion moves are only emitted when SeeMove==1 */
+    /* GenCompMoves() writes ExtraCapture[k] only for the lion moves it emits; other slots
+     * keep whatever the PREVIOUS generation left there. It is zeroed nowhere GenCompMoves
+     * reaches -- only ConsiderMove (backend.c:1813) clears it, and we bypass that. So an
+     * ordinary move can inherit a stale en-route square: fmtMove then prints a phantom
+     * "<from>,<stale>,<to>" leg (making the move unmatchable, so a legal move is refused),
+     * and applyIndex would feed the stale square to LionVictim and delete an innocent piece.
+     * Clear it up front so only this generation's real lion legs remain. */
+    memset(ExtraCapture, 0, sizeof ExtraCapture);
     GenCompMoves();              /* fills CompLegal[1..LegalMoves], ExtraCapture[], Comp[]=Squares */
     resetSearchFlags();
     cacheN = LegalMoves;
@@ -366,15 +385,96 @@ static void explainIllegal(const char *mvRaw)
     printf("Illegal move (%s): %s\n", reason, mvRaw); fflush(stdout);
 }
 
-/* apply CompLegal[k] onto the board via the backend's own move path */
-static void applyIndex(int k)
+/* Apply CompLegal[k] onto the board via the backend's own move path.
+ * Returns 0 if the backend refused the move. CompLegal[] is only PSEUDO-legal: nothing
+ * filters out moves that leave your own King en prise. The backend catches those the way
+ * the GUI does -- it plays the move, LookCheck() sees the King attacked (Checked==2) and
+ * NextTurn2() rolls it back with TakeBack() (backend.c:3685) -- leaving Turn unflipped.
+ * So a flipped Turn is the backend's "the move stood" verdict, for real moves as for the
+ * null move. Without this the engine would report nothing, the GUI would believe an
+ * illegal move was played, and the two would silently desync. */
+static int applyIndex(int k)
 {
+    char was[8];
+    strcpy(was, Turn);
     BestMove = k;
     LionVictim.Piece = ExtraCapture[k].Piece;   /* mandatory for lion en-route capture */
     LionVictim.File  = ExtraCapture[k].File;
     LionVictim.Rank  = ExtraCapture[k].Rank;
     resetSearchFlags();
     MakeBestMove();                             /* plays it, flips turn via NextTurn2 */
+    return strcmp(was, Turn) != 0;
+}
+
+/* ---- "@@@@": the CECP null move (pass) ---- */
+
+/* Passing in the large variants is not a rules-level null move -- it is a lion move.
+ * A lion-powered piece steps to an adjacent square and straight back (jitto), which
+ * leaves the position unchanged and thus reads as a pass. ShogiVar already implements
+ * exactly that: LionIgui() (backend.c:3014), reached in the GUI by double-clicking such
+ * a piece ("It is now possible to effectively pass a turn with a Lion powered piece",
+ * ChangeLog:93). So "@@@@" only has to drive LionIgui(); the rules come for free.
+ *
+ * LionIgui()'s own gate (backend.c:3027) is also what confines passing to Chu, Dai,
+ * Tenjiku, DaiDai, Maka and Tai: those are precisely the six variants whose Data/*.dat
+ * carries a piece with lion power, so no variant list is needed here -- the piece data
+ * IS the list. (A side with no lion-powered piece left cannot pass, which is the
+ * historic rule and what HaChu enforces too.)
+ *
+ * Returns the Grafix index LionIgui() wants in `I`, or -1 if this side cannot pass. */
+static int passPiece(void)
+{
+    int f, r, black = !strcmp(Turn, "Black");
+    if (BoardSizeY <= 11) return -1;            /* LionIgui's board gate (backend.c:3017) */
+    for (r = 1; r <= BoardSizeY; r++)
+        for (f = 1; f <= BoardSizeX; f++) {
+            int p = Squares[f][r];
+            if (p == 0 || (p > 0) != black) continue;
+            if (Pieces[abs(p)].special == 'L' ||
+                !strcmp(Pieces[abs(p)].Name, "Horned Falcon") ||
+                !strcmp(Pieces[abs(p)].Name, "Soaring Eagle") ||
+                (!strcmp(Pieces[abs(p)].Name, "Teaching King") && TeachVer == 2))
+                return Grafix[f][r];
+        }
+    return -1;
+}
+
+/* Play the null move; returns 0 if the backend refused it.
+ *
+ * We do NOT hand-flip Turn: LionIgui() -> NextTurn() -> NextTurn2() is the backend's own
+ * turn change, and it adjudicates the pass for us. A passer who would be left in check
+ * trips LookCheck() -> Checked==2 -> TakeBack() (backend.c:3685), which undoes the pass
+ * (board and Grafix restored, Turn flipped back) exactly as it would for any other move
+ * that leaves the King attacked. So "did Turn flip?" IS the legality verdict, in
+ * ShogiVar's own terms -- including its rule that Tenjiku/Maka/Tai *do* let you stay in
+ * check (backend.c:3393) while Chu/Dai/DaiDai do not. */
+static int applyPass(int graf)
+{
+    char was[8];
+    strcpy(was, Turn);
+    I = graf;
+    /* A pass must leave the position unchanged, so it must not promote. NextTurn() offers
+     * promotion whenever the piece stands in the zone (backend.c:3632) and nullfront's
+     * MsgBox answers "Yes" (nullfront.c:16) -- a Tenjiku Lion would silently become a Lion
+     * Hawk. NoPro is the backend's own "no promotion this turn" flag; NextTurn2 clears it. */
+    NoPro = 1;
+    Taken = 0; Dropped = 0;
+    LionPiece = -1;              /* buildCache() resets this; the pass path skips buildCache, and a
+                                    stale LionPiece==I would send LookCheck's Validate down LionPower2 */
+    resetSearchFlags();          /* CompMove=0 -> LionIgui takes NextTurn()'s human path */
+    strcpy(CMoveSTR, "");
+    LionIgui();                  /* writes the TakeBack-safe Score[] self-entry, then NextTurn() */
+    resetSearchFlags();
+    return strcmp(was, Turn) != 0;
+}
+
+/* "@@@@" (tolerating a trailing \r). Deliberately not routed through normalize(): that
+ * strips '-' and 'x', and its callers' buffers are smaller than an input line. */
+static int isPass(const char *s)
+{
+    if (strncmp(s, "@@@@", 4)) return 0;
+    for (s += 4; *s; s++) if (!isspace((unsigned char)*s)) return 0;
+    return 1;
 }
 
 /* ---- variant / game setup ---- */
@@ -415,11 +515,29 @@ static void startGame(const VariantInfo *v)
 static void engineMove(void)
 {
     char mv[24];
-    if (!gameActive || GameOver) return;
+    if (!gameActive) return;
+    if (GameOver) {
+        /* The game is already over on entry: the opponent's last move (or pass) checkmated us
+         * (or captured our King in Tenjiku/Maka/Tai), and NextTurn2 set GameOver and flipped
+         * Turn to the losing side -- us. We never reached the search, so the result was never
+         * announced. Announce it now, or the GUI waits forever for a move. (When the engine's
+         * OWN move ends the game it is announced at the bottom of this function and gameActive
+         * is cleared, so a GameOver seen here is always opponent-inflicted.) */
+        printf(!strcmp(Turn, "Black") ? "0-1 {Black is mated}\n" : "1-0 {White is mated}\n");
+        fflush(stdout);
+        gameActive = 0;
+        return;
+    }
     if (!enginePlays[0] || strcmp(enginePlays, Turn)) return;   /* not our turn */
 
     buildCache();
-    if (cacheN == 0) {          /* no legal move: we are mated / stalemated */
+    if (cacheN == 0) {          /* no legal move: we are mated / stalemated ... */
+        int graf = GameOver ? -1 : passPiece();
+        if (graf >= 0 && TurnCount < HISTORY_MAX - 1 && applyPass(graf)) {   /* ... unless we can still pass */
+            printf("move @@@@\n");
+            fflush(stdout);
+            return;
+        }
         printf(!strcmp(Turn, "Black") ? "0-1 {No moves: %s loses}\n" : "1-0 {No moves: %s loses}\n", Turn);
         fflush(stdout);
         gameActive = 0;
@@ -507,6 +625,7 @@ int main(void)
             buildCache();
             printf("# %d legal moves for %s:", cacheN, Turn);
             for (k = 1; k <= cacheN; k++) printf(" %s", cache[k]);
+            if (passPiece() >= 0) printf(" @@@@");
             printf("\n");
             continue;
         }
@@ -526,10 +645,27 @@ int main(void)
             if (startsWith(line, "usermove")) { mv = line + 8; while (*mv == ' ') mv++; }
             if (!gameActive) { printf("Error (no game active): %s\n", line); continue; }
 
+            if (isPass(mv)) {           /* the null move: a pass, not a drop */
+                int graf = passPiece();
+                if (TurnCount >= HISTORY_MAX - 1)
+                    printf("Illegal move (the move history is full so a pass cannot be recorded): %s\n", mv);
+                else if (graf < 0)
+                    printf("Illegal move (%s has no Lion-powered piece to pass with): %s\n", Turn, mv);
+                else if (!applyPass(graf))
+                    printf("Illegal move (passing would leave your King in check): %s\n", mv);
+                else { fflush(stdout); if (!forceMode) engineMove(); continue; }
+                fflush(stdout);
+                continue;
+            }
+
             buildCache();
             k = matchMove(mv);
             if (k == 0) { explainIllegal(mv); continue; }
-            applyIndex(k);
+            if (!applyIndex(k)) {   /* pseudo-legal: the backend played it and took it back */
+                printf("Illegal move (it would leave your King in check): %s\n", mv);
+                fflush(stdout);
+                continue;
+            }
             if (!forceMode) engineMove();
         }
     }
