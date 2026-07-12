@@ -1,2 +1,158 @@
-# svengine
-ShogiVar 1.55 engine
+# ShogiVar XBoard/CECP engine
+
+A standalone [Chess Engine Communication Protocol](https://www.gnu.org/software/xboard/engine-intf.html)
+(CECP / "xboard protocol") engine that plays the shogi variants from **ShogiVar**.
+It reuses ShogiVar's rules + AI (`../backend.c`) unchanged and drives it headlessly
+over stdin/stdout, with no GTK, dialogs, or drawing code.
+
+## Files
+
+| File | Purpose |
+|------|---------|
+| `svengine.c`  | CECP protocol loop, coordinate codec, move cache, variant table |
+| `nullfront.c` | no-op implementation of `frontend.h` + the `FORM` function pointers |
+| `config.h`    | minimal `config.h` (`DATADIR`) so `backend.c` builds without autotools |
+| `build.bat` / `Makefile` | MSVC / gcc build |
+
+The engine links against `../backend.c` and `../common.h`. The **only** change to the
+shared backend is a behaviour-preserving split of `CompMain()` into `GenCompMoves()`
+(generate the legal-move list) and `MakeBestMove()` (play `CompLegal[BestMove]` down the
+identical apply path the computer player uses); `CompMain()` itself is unchanged, so the
+GTK build is unaffected.
+
+## Build
+
+```
+# Windows (MSVC) -- from a VS command prompt, or let build.bat find vcvars:
+cd engine && build.bat
+
+# Linux / macOS (gcc or clang):
+cd engine && make
+```
+
+Do **not** define the `MSVC` macro: leave it undefined so `backend.c` takes the
+`MoveObject()` free-function path that `nullfront.c` provides.
+
+## Run
+
+The engine needs ShogiVar's `Data/` directory. It defaults to `./Data` relative to the
+current directory; override with `SHOGIVAR_DATA`:
+
+```
+SHOGIVAR_DATA=../Data ./svengine        # or run it from the repo root where ./Data exists
+```
+
+Under XBoard:
+
+```
+xboard -fcp ./svengine -fd /path/to/engine -variant shogi
+```
+
+Smoke test (deterministic):
+
+```
+$ printf 'xboard\nprotover 2\nnew\ngo\nquit\n' | SHOGIVAR_DATA=../Data ./svengine
+feature myname="ShogiVar 1.55" variants="shogi,micro_shogi,5x5+5_shogi,6x6+6_shogi,whale_shogi,7x7+6_shogi,yarishogi,heian_shogi,sho,washogi,heian_dai_shogi,chu,dai,tenjiku,daidai,maka,tai" usermove=1 ping=1 setboard=0 sigint=0 sigterm=0 colors=0 draw=0 analyze=0 san=0 debug=1 done=1
+move c1c2
+```
+
+The engine also understands a non-protocol `moves` command that prints the legal-move list
+for the side to move (handy for debugging; a real GUI never sends it).
+
+### Illegal-move diagnostics
+
+A rejected move is reported in CECP's `Illegal move (reason): <move>` form, and the reason
+names the piece, its colour, and the specific cause:
+
+```
+Illegal move (that piece is the White Pawn but it is Black to move): a7a6
+Illegal move (the Black King cannot capture your own Gold): e1d1
+Illegal move (the Black Silver does not move to that square its legal targets are g2 f2): g1g4
+Illegal move (the Black Pawn cannot promote on this move so remove the +): e3e4+
+Illegal move (the from square is off the 13x13 board): a13a14
+Illegal move (Black has no Rook in hand to drop): R@e5
+Illegal move (the drop square holds a Black Pawn): P@e3
+Illegal move (the move cannot be parsed): hello
+```
+
+Causes distinguished: off-board square, empty from-square, wrong-colour piece, capturing
+your own piece, a destination the piece cannot reach (with its actual legal targets listed),
+promotion required / forbidden, and for drops: unknown piece letter, piece not in hand, or an
+occupied target. Reason text is kept free of `(`, `)` and `:` so the line stays parseable.
+
+## Variant support
+
+All 17 ShogiVar variants **load, generate legal moves, and the AI plays**, and all 17 are
+advertised in the `feature variants=` line. Names are the caller's requested tokens:
+
+| GUI name          | ShogiVar | Board | Notes |
+|-------------------|----------|-------|-------|
+| `shogi`           | Shogi    | 9×9   | |
+| `micro_shogi`     | Micro    | 4×5   | |
+| `5x5+5_shogi`     | Mini     | 5×5   | |
+| `6x6+6_shogi`     | Judkin   | 6×6   | Judkins Shogi |
+| `whale_shogi`     | Whale    | 6×6   | |
+| `7x7+6_shogi`     | Tori     | 7×7   | |
+| `yarishogi`       | Yari     | 7×9   | |
+| `heian_shogi`     | HShogi   | 9×8   | Heian Shogi |
+| `sho`             | Sho      | 9×9   | Sho Shogi |
+| `washogi`         | Wa       | 11×11 | |
+| `heian_dai_shogi` | Heian    | 13×13 | Heian Dai Shogi |
+| `chu`             | Chu      | 12×12 | lion / igui |
+| `dai`             | Dai      | 15×15 | lion / lion-dog |
+| `tenjiku`         | Tenjiku  | 16×16 | fire-demon burn |
+| `daidai`          | DaiDai   | 17×17 | |
+| `maka`            | Maka     | 19×19 | Maka Dai Dai; emperor |
+| `tai`             | Tai      | 25×25 | emperor teleport |
+
+**Euro Shogi (`8x8+5_shogi`) is not available** — ShogiVar has no 8×8 Euro variant (no data
+file, no rules in `backend.c`).
+
+Move-encoding completeness (the `enc` field in the variant table):
+
+- The 9 boards with ≤9 ranks and no special pieces (shogi, micro, mini, judkin, whale, tori,
+  yari, heian_shogi, sho) encode losslessly as coordinate atoms: `e3e4`, `e3e4+` (promote),
+  `P@e5` (drop). Drop labels are unique per piece type (Yari drops three `Y*` pieces).
+- Ranks are 1-based (bottom rank `1`), with ranks ≥10 written as two digits (e.g. `c13c12`
+  on the 13×13 board). This matches XBoard's rule exactly — `common.h` counts ranks from 0
+  *only* on a board of exactly 10 ranks (`ONE = '1' - (BOARD_HEIGHT == 10)`), and no ShogiVar
+  variant has 10 ranks, so every board here is 1-based.
+- The exotic variants (chu, dai, tenjiku, daidai, maka, tai) have **lion two-leg moves,
+  igui (capture-in-place), fire-demon burns and emperor teleports**. ShogiVar stores the
+  intermediate square of a lion move in a separate array (`ExtraCapture[]`), and the engine
+  emits it best-effort as a `from,mid,to` three-square string so distinct lion moves stay
+  distinguishable on the wire. Fully conformant multi-leg notation (a separate `move` line
+  per leg, per HGM's HaChu) is a documented next step; single-square play is correct.
+
+## How it works
+
+`buildCache()` generates the legal moves once (`GenCompMoves`) and formats each
+`CompLegal[k]` into a CECP string, caching string↔index. An incoming move is matched by
+normalized string compare to recover `k`, then `applyIndex(k)` plays it. One formatter thus
+serves output, input-matching, and legality, and two moves can never collide because
+distinct moves format to distinct strings. Drop labels are made unique per piece type
+(Yari drops three `Y*` pieces; the initial-letter scheme would alias them).
+
+Integration invariants the engine maintains (each was found to silently corrupt results if
+violated):
+
+- `Computer = "None"` throughout, so ShogiVar never auto-replies for a side
+  (`SetPieces`/`NextTurn2` both call `CompMain()` when `Computer == Turn`).
+- `SeeMove = 1` during generation, or Lion moves are silently omitted.
+- `LionVictim = ExtraCapture[k]` before applying, or a Lion's en-route capture is lost and
+  igui degenerates into a pass.
+- `NullFrontInit()` runs before `SetPieces()`, so the `Board.*` function pointers are
+  non-NULL when `SetPieces`/`NextTurn2` dereference them.
+
+## Notes / next steps
+
+1. **Board rendering handshake**: the engine advertises variant names but does not yet emit
+   `feature setup=` + FEN + `piece` (XBetza) definitions, so a GUI must already know each
+   board (QBoard does). Adding a `setup`/FEN emitter per variant would make the engine fully
+   self-describing; the *move encoding* is already in place.
+2. **Exotic multi-leg notation**: lion two-leg / igui moves are emitted as `from,mid,to`;
+   full CECP conformance (one `move` line per leg, per HGM's HaChu) is the remaining wire
+   step. Fire-demon burns and emperor teleports are applied correctly on the board but are
+   not separately spelled in the move string.
+3. **No time management**: strength is the AI's search width (`Grade`, default Weak =
+   `Level 1`); `level`/`st`/`sd`/`time`/`otim` are accepted and ignored.

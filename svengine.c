@@ -1,0 +1,537 @@
+/*
+ * svengine.c -- a standalone XBoard/CECP engine wrapped around ShogiVar's
+ * rules + AI (backend.c), driven headlessly through nullfront.c.
+ *
+ * ShogiVar's backend.c is reused verbatim. The only backend change is a
+ * behaviour-preserving split of CompMain() into GenCompMoves() (fill CompLegal[])
+ * and MakeBestMove() (play CompLegal[BestMove]); CompMain() itself is unchanged.
+ *
+ * Move exchange strategy: on every position where a move must be validated or
+ * chosen, we generate the full legal-move list once (GenCompMoves), format each
+ * entry into a CECP coordinate string, and cache string<->index. Incoming moves
+ * are matched by string comparison; our own move is formatted from the same
+ * table. This makes multi-digit ranks, drops and promotion/deferral all fall out
+ * of one formatter, and it disambiguates moves that share a from/to square (Chu
+ * lion moves) because their cached strings differ.
+ *
+ * Coordinate encoding follows XBoard's own macros: file 'a' is the leftmost file
+ * (AAA), and the rank character is r + ONE where ONE = '1' - (BOARD_HEIGHT > 9),
+ * so on boards taller than 9 ranks the bottom rank is '0' and ranks >= 10 print
+ * as two decimal digits (XBoard common.h / CoordsToComputerAlgebraic).
+ */
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <ctype.h>
+
+#include "common.h"
+#include "backend.h"
+#include "frontend.h"
+
+/* ---- backend.c globals we drive (not all are exported by backend.h) ---- */
+#define SZX 26
+#define SZY 26
+
+typedef struct { INT StartFile, StartRank, EndFile, EndRank, StartPiece, EndPiece; } LegalList;
+typedef struct { INT File, Rank, Piece; } Layout;
+
+extern INT Squares[SZX][SZY], Grafix[SZX][SZY];
+extern LegalList CompLegal[2001];
+extern Layout ExtraCapture[2001];
+extern Layout LionVictim;
+extern INT BestMove, CompMove, Evaluate, Influence, EndMove, LionPiece;
+extern INT Loading, GameOver, Drop, Capture, Reload, Suggest, LookMate, PieceNum;
+extern INT ShowLast, Eval, Notate, Timing, AutoPromote, SeeMove, Level;
+extern INT WhiteKing, BlackKing;
+extern INT CapRef[2 * 30];
+extern INT InHand[2 * 30];
+
+extern void GenCompMoves(void);
+extern void MakeBestMove(void);
+extern void CompMain(void);
+extern void SetKings(void);
+extern void SetDifficulty(void);
+extern void NullFrontInit(void);
+
+/* ---- one variant table row ---- */
+typedef struct {
+    const char *choice;   /* ShogiVar 'Choice' string */
+    const char *xname;    /* name announced to the GUI (variant / label) */
+    int enc;              /* move-encoding completeness (informational; all are advertised):
+                             0 = every legal move is a coordinate atom (<=9 ranks)
+                             1 = plain atomic moves on a board taller than 9 ranks (ranks are
+                                 1-based, >=10 as two digits, per XBoard's rule) -- as wire-
+                                 complete as tier 0, just on a bigger board
+                             2 = exotic: lion two-leg / igui / fire-demon burn / emperor teleport
+                                 -- generated & played headlessly; multi-leg wire encoding is
+                                 emitted best-effort (from,mid,to) but not yet fully conformant */
+} VariantInfo;
+
+/* All 17 ShogiVar variants load, generate legal moves, and play; all are advertised.
+ * Names below are the caller's requested tokens. Note: ShogiVar has no Euro Shogi
+ * (8x8) variant, so it is not present. ShogiVar 'Heian' is the 13x13 board (Heian Dai
+ * Shogi) and 'HShogi' is the 9x8 board (Heian Shogi). */
+static const VariantInfo VARIANTS[] = {
+    { "Shogi",  "shogi",           0 },
+    { "Micro",  "micro_shogi",     0 },
+    { "Mini",   "5x5+5_shogi",     0 },
+    { "Judkin", "6x6+6_shogi",     0 },  /* Judkins Shogi */
+    { "Whale",  "whale_shogi",     0 },
+    { "Tori",   "7x7+6_shogi",     0 },
+    { "Yari",   "yarishogi",       0 },
+    { "HShogi", "heian_shogi",     0 },  /* 9x8  Heian Shogi */
+    { "Sho",    "sho",             0 },  /* Sho Shogi */
+    { "Wa",     "crazywa",         1 },  /* 11x11 */
+    { "Heian",  "heian_dai_shogi", 1 },  /* 13x13 Heian Dai Shogi */
+    { "Chu",    "chu",             2 },  /* 12x12: two-leg lion + igui */
+    { "Dai",    "dai",             2 },  /* 15x15: lion / lion-dog */
+    { "Tenjiku","tenjiku",         2 },  /* 16x16: fire-demon burn; AI internally disabled */
+    { "DaiDai", "daidai",          2 },  /* 17x17 */
+    { "Maka",   "maka",            2 },  /* 19x19 Maka Dai Dai */
+    { "Tai",    "tai",             2 },  /* 25x25: emperor teleport */
+};
+#define NVARIANTS ((int)(sizeof VARIANTS / sizeof VARIANTS[0]))
+
+static const VariantInfo *findVariant(const char *name)
+{
+    int i;
+    for (i = 0; i < NVARIANTS; i++)
+        if (!strcmp(VARIANTS[i].choice, name) || !strcmp(VARIANTS[i].xname, name))
+            return &VARIANTS[i];
+    return NULL;
+}
+
+/* ---- engine state ---- */
+static const VariantInfo *curVariant;
+static int   forceMode  = 1;      /* CECP starts in force mode until "new"/"go" */
+static char  enginePlays[8] = ""; /* "Black" / "White" / "" (nobody) */
+static int   gameActive = 0;
+
+/* move cache: cache[k] is the CECP string for CompLegal[k], 1..cacheN */
+static char  cache[2001][20];
+static int   cacheN = 0;
+
+/* ---- coordinate formatting (XBoard ONE/AAA convention) ---- */
+
+/* write the rank of ShogiVar Rank r (1..H) to out; returns chars written.
+ * Follows XBoard's rule exactly (common.h: ONE = '1' - (BOARD_HEIGHT == 10)):
+ * ranks are 1-based (bottom rank '1') on every board EXCEPT one of exactly 10
+ * ranks, where counting starts at 0 (bottom '0', ranks 0..9) so each still fits a
+ * single digit. On taller boards ranks >= 10 print as two digits. No ShogiVar
+ * variant has exactly 10 ranks, so in practice every board here is 1-based. */
+static int fmtRank(int r, char *out)
+{
+    int rtFromBottom = BoardSizeY - r;               /* Rank H = bottom = 0 */
+    int one = (BoardSizeY == 10) ? '0' : '1';
+    int v = rtFromBottom + (one - '0');              /* the displayed rank number */
+    if (rtFromBottom + one <= '9') { out[0] = (char)(rtFromBottom + one); return 1; }
+    out[0] = (char)(v / 10 + '0');
+    out[1] = (char)(v % 10 + '0');
+    return 2;
+}
+
+/* ShogiVar (File,Rank) -> "<file><rank>" ; File 1 = 'a' (leftmost) */
+static int fmtSquare(int file, int rank, char *out)
+{
+    int n = 0;
+    out[n++] = (char)('a' + (file - 1));
+    n += fmtRank(rank, out + n);
+    return n;
+}
+
+/* A unique drop letter per droppable piece TYPE (abs piece number). Using the
+ * sname's initial alone is not unique -- e.g. Yari Shogi drops Yari Knight/
+ * Bishop/Rook, all sname "Y*". Collisions are resolved to the next free letter.
+ * The same table formats and matches, so the labels only need to be internally
+ * consistent (a GUI-facing FEN piece-to-char map is future work; see README). */
+static char dropLetter[1000];
+
+static void buildDropLetters(void)
+{
+    int i; char used[128];
+    memset(dropLetter, 0, sizeof dropLetter);
+    memset(used, 0, sizeof used);
+    for (i = 1; i <= Capture; i++) {
+        int p = abs(CapRef[i]);
+        char c;
+        if (p <= 0 || p >= 1000 || dropLetter[p]) continue;
+        c = (char)toupper((unsigned char)Pieces[p].sname[0]);
+        if (c < 'A' || c > 'Z' || used[(int)c])
+            for (c = 'A'; c <= 'Z'; c++) if (!used[(int)c]) break;
+        used[(int)c] = 1;
+        dropLetter[p] = c;
+    }
+}
+
+/* Format CompLegal[k] (+ExtraCapture[k]) into a CECP move string. */
+static void fmtMove(int k, char *out)
+{
+    LegalList *m = &CompLegal[k];
+    int n = 0;
+    if (m->StartFile == 0) {
+        /* drop: <PieceLetter>@<dest> with a per-type unique letter */
+        int p = abs(m->StartPiece);
+        char c = (p > 0 && p < 1000 && dropLetter[p]) ? dropLetter[p]
+                 : (char)toupper((unsigned char)Pieces[p].sname[0]);
+        out[n++] = c;
+        out[n++] = '@';
+        n += fmtSquare(m->EndFile, m->EndRank, out + n);
+    } else {
+        n += fmtSquare(m->StartFile, m->StartRank, out + n);
+        if (ExtraCapture[k].Piece != 0) {
+            /* lion move with an en-route capture: emit two legs
+             * <from>,<intermediate>,<to> so the wire string is unique. */
+            out[n++] = ',';
+            n += fmtSquare(ExtraCapture[k].File, ExtraCapture[k].Rank, out + n);
+            out[n++] = ',';
+        }
+        n += fmtSquare(m->EndFile, m->EndRank, out + n);
+        /* promotion: a board move whose piece type changes carries a trailing '+'.
+         * The promote/defer pair share from/to, so '+' is what tells them apart. */
+        if (abs(m->EndPiece) != abs(m->StartPiece)) out[n++] = '+';
+    }
+    out[n] = '\0';
+}
+
+/* ---- move generation + caching ---- */
+
+static void resetSearchFlags(void)
+{
+    CompMove = 0; Evaluate = 0; Influence = 0; EndMove = 0; SeeMove = 1;
+}
+
+/* generate legal moves for the side to move and (re)build the string cache */
+static void buildCache(void)
+{
+    int k;
+    LionPiece = -1;
+    SeeMove = 1;                 /* REQUIRED: Lion moves are only emitted when SeeMove==1 */
+    GenCompMoves();              /* fills CompLegal[1..LegalMoves], ExtraCapture[], Comp[]=Squares */
+    resetSearchFlags();
+    cacheN = LegalMoves;
+    for (k = 1; k <= cacheN; k++) fmtMove(k, cache[k]);
+}
+
+/* case/space-insensitive-ish normalisation of an incoming move string */
+static void normalize(const char *in, char *out)
+{
+    int j = 0;
+    while (*in) {
+        char c = *in++;
+        if (c == ' ' || c == '\t' || c == '\r' || c == '\n') continue;
+        if (c == 'x' || c == 'X' || c == '-') continue;   /* tolerate 7g-7f / e2xe4 */
+        out[j++] = c;
+    }
+    out[j] = '\0';
+}
+
+/* return the CompLegal index matching s, or 0 if none */
+static int matchMove(const char *s)
+{
+    char want[24], have[24]; int k;
+    normalize(s, want);
+    for (k = 1; k <= cacheN; k++) {
+        normalize(cache[k], have);
+        if (!strcmp(want, have)) return k;
+    }
+    return 0;
+}
+
+/* ---- illegal-move diagnostics ---- */
+
+static const char *colorOf(int piece) { return piece > 0 ? "Black" : "White"; }
+
+/* Parse one square at s[*i]: a file letter then 1-2 rank digits, into ShogiVar
+ * (file 1.., rank 1..). Inverse of fmtSquare/fmtRank. Returns 1 on success. */
+static int parseSquare(const char *s, int *i, int *file, int *rank)
+{
+    int f, digits = 0, val = 0, one;
+    char c = s[*i];
+    if (c < 'a' || c > 'z') return 0;
+    f = c - 'a' + 1;
+    (*i)++;
+    while (s[*i] >= '0' && s[*i] <= '9') { val = val * 10 + (s[*i] - '0'); (*i)++; digits++; }
+    if (!digits) return 0;
+    one = (BoardSizeY == 10) ? 0 : 1;            /* inverse of fmtRank's ONE offset */
+    *file = f;
+    *rank = BoardSizeY - val + one;              /* Rank = H - displayed + one */
+    return 1;
+}
+
+static int onBoard(int file, int rank)
+{
+    return file >= 1 && file <= BoardSizeX && rank >= 1 && rank <= BoardSizeY;
+}
+
+/* Count this side's legal moves from (ff,fr); append up to `cap` destinations to `list`. */
+static int legalFrom(int ff, int fr, char *list, int cap)
+{
+    int k, n = 0; list[0] = '\0';
+    for (k = 1; k <= cacheN; k++) {
+        if (CompLegal[k].StartFile != ff || CompLegal[k].StartRank != fr) continue;
+        if (n < cap) {
+            char sq[8]; int m = fmtSquare(CompLegal[k].EndFile, CompLegal[k].EndRank, sq); sq[m] = 0;
+            if (n) strcat(list, " ");
+            strcat(list, sq);
+        }
+        n++;
+    }
+    return n;
+}
+
+/* Print a CECP "Illegal move (reason): mv" line naming the piece + colour and the
+ * specific cause. Reason text is kept free of '(' ')' ':' so the line stays parseable.
+ * Assumes buildCache() has run for the side to move (cache = its legal moves). */
+static void explainIllegal(const char *mvRaw)
+{
+    char s[64]; int i = 0;
+    int isDrop = 0; char dl = 0;
+    int ff = 0, fr = 0, tf = 0, tr = 0, plus = 0;
+    int from, to, sideBlack;
+    char reason[300];
+
+    normalize(mvRaw, s);
+    sideBlack = !strcmp(Turn, "Black");
+
+    if (s[0] && s[1] == '@') { isDrop = 1; dl = (char)toupper((unsigned char)s[0]); i = 2; }
+
+    if (isDrop) {
+        int p = 0, k, inHand = 0;
+        for (k = 1; k <= Capture; k++) { int q = abs(CapRef[k]); if (q > 0 && q < 1000 && dropLetter[q] == dl) { p = q; break; } }
+        if (!parseSquare(s, &i, &tf, &tr) || !onBoard(tf, tr))
+            snprintf(reason, sizeof reason, "the drop square is off the %dx%d board", BoardSizeX, BoardSizeY);
+        else if (!p)
+            snprintf(reason, sizeof reason, "no droppable piece is labelled %c", dl);
+        else {
+            int lo = sideBlack ? 1 : Capture + 1, hi = sideBlack ? Capture : Capture * 2, slot;
+            for (slot = lo; slot <= hi; slot++) if (abs(CapRef[slot]) == p && InHand[slot] > 0) inHand = 1;
+            if (!inHand)
+                snprintf(reason, sizeof reason, "%s has no %s in hand to drop", Turn, Pieces[p].Name);
+            else if (Squares[tf][tr] != 0)
+                snprintf(reason, sizeof reason, "the square holds a %s %s", colorOf(Squares[tf][tr]), Pieces[abs(Squares[tf][tr])].Name);
+            else
+                snprintf(reason, sizeof reason, "dropping the %s there is not a legal drop", Pieces[p].Name);
+        }
+        printf("Illegal move (%s): %s\n", reason, mvRaw); fflush(stdout);
+        return;
+    }
+
+    if (!parseSquare(s, &i, &ff, &fr)) {
+        printf("Illegal move (the move cannot be parsed): %s\n", mvRaw); fflush(stdout); return;
+    }
+    { int j = i, lf, lr, got = 0;         /* to-square = last square token (skip lion mid-legs) */
+      while (s[j]) {
+        if (s[j] >= 'a' && s[j] <= 'z') { int jj = j; if (parseSquare(s, &jj, &lf, &lr)) { tf = lf; tr = lr; j = jj; got = 1; continue; } }
+        j++;
+      }
+      if (!got) { tf = ff; tr = fr; }
+    }
+    plus = (strchr(s, '+') != NULL);
+
+    if (!onBoard(ff, fr)) {
+        snprintf(reason, sizeof reason, "the from square is off the %dx%d board", BoardSizeX, BoardSizeY);
+    } else if (!onBoard(tf, tr)) {
+        snprintf(reason, sizeof reason, "the to square is off the %dx%d board", BoardSizeX, BoardSizeY);
+    } else if ((from = Squares[ff][fr]) == 0) {
+        snprintf(reason, sizeof reason, "there is no piece on the from square");
+    } else if ((from > 0) != sideBlack) {
+        snprintf(reason, sizeof reason, "that piece is the %s %s but it is %s to move",
+                 colorOf(from), Pieces[abs(from)].Name, Turn);
+    } else if ((to = Squares[tf][tr]) != 0 && (to > 0) == (from > 0)) {
+        snprintf(reason, sizeof reason, "the %s %s cannot capture your own %s",
+                 colorOf(from), Pieces[abs(from)].Name, Pieces[abs(to)].Name);
+    } else {
+        char list[256]; int nfrom = legalFrom(ff, fr, list, 12);
+        int k, sameSquare = 0, promRequired = 0, promForbidden = 0;
+        for (k = 1; k <= cacheN; k++) {
+            if (CompLegal[k].StartFile != ff || CompLegal[k].StartRank != fr) continue;
+            if (CompLegal[k].EndFile != tf || CompLegal[k].EndRank != tr) continue;
+            sameSquare = 1;
+            { int legalProm = (abs(CompLegal[k].EndPiece) != abs(CompLegal[k].StartPiece));
+              if (legalProm && !plus) promRequired = 1;
+              if (!legalProm && plus) promForbidden = 1; }
+        }
+        from = Squares[ff][fr];
+        if (sameSquare && promRequired)
+            snprintf(reason, sizeof reason, "the %s %s must promote on this move so append a +", colorOf(from), Pieces[abs(from)].Name);
+        else if (sameSquare && promForbidden)
+            snprintf(reason, sizeof reason, "the %s %s cannot promote on this move so remove the +", colorOf(from), Pieces[abs(from)].Name);
+        else if (nfrom == 0)
+            snprintf(reason, sizeof reason, "the %s %s has no legal move now it may be blocked pinned or your King is in check", colorOf(from), Pieces[abs(from)].Name);
+        else
+            snprintf(reason, sizeof reason, "the %s %s does not move to that square its legal targets are %s%s",
+                     colorOf(from), Pieces[abs(from)].Name, list, nfrom > 12 ? " ..." : "");
+    }
+    printf("Illegal move (%s): %s\n", reason, mvRaw); fflush(stdout);
+}
+
+/* apply CompLegal[k] onto the board via the backend's own move path */
+static void applyIndex(int k)
+{
+    BestMove = k;
+    LionVictim.Piece = ExtraCapture[k].Piece;   /* mandatory for lion en-route capture */
+    LionVictim.File  = ExtraCapture[k].File;
+    LionVictim.Rank  = ExtraCapture[k].Rank;
+    resetSearchFlags();
+    MakeBestMove();                             /* plays it, flips turn via NextTurn2 */
+}
+
+/* ---- variant / game setup ---- */
+
+static void engineDefaults(void)
+{
+    strcpy(Computer, "None");   /* never let the backend auto-reply */
+    ShowLast = 0; Eval = 0; Notate = 0; Timing = 1; AutoPromote = 0;
+    Suggest = 0; LookMate = 0; SeeMove = 1;
+}
+
+static const char *dataDir(void)
+{
+    const char *e = getenv("SHOGIVAR_DATA");
+    return (e && *e) ? e : "./Data";
+}
+
+static void startGame(const VariantInfo *v)
+{
+    curVariant = v;
+    NullFrontInit();
+    strcpy(Direct, (char *)dataDir());
+    strcpy(Choice, (char *)v->choice);
+    strcpy(Grade, "Weak");
+    engineDefaults();
+    Loading = 0; Reload = 1;
+    GameOver = 0;
+    SetDifficulty();
+    SetPieces();                /* loads Data/<Choice>.dat, sets up the board */
+    engineDefaults();
+    buildDropLetters();         /* unique drop labels for this variant's hand pieces */
+    gameActive = 1;
+    buildCache();               /* ready to accept the first move (Black to move) */
+}
+
+/* ---- engine move ---- */
+
+static void engineMove(void)
+{
+    char mv[24];
+    if (!gameActive || GameOver) return;
+    if (!enginePlays[0] || strcmp(enginePlays, Turn)) return;   /* not our turn */
+
+    buildCache();
+    if (cacheN == 0) {          /* no legal move: we are mated / stalemated */
+        printf(!strcmp(Turn, "Black") ? "0-1 {No moves: %s loses}\n" : "1-0 {No moves: %s loses}\n", Turn);
+        fflush(stdout);
+        gameActive = 0;
+        return;
+    }
+    CompMain();                 /* generate + search + play the best move + flip turn */
+
+    if (BestMove >= 1) {
+        /* CompLegal[BestMove] still holds the move we just played
+         * (MakeBestMove clears LegalMoves but not the CompLegal entries) */
+        fmtMove(BestMove, mv);
+        printf("move %s\n", mv);
+        fflush(stdout);
+    }
+    if (GameOver) {
+        /* NextTurn2 flipped Turn to the side that is now checkmated */
+        printf(!strcmp(Turn, "Black") ? "0-1 {Black is mated}\n" : "1-0 {White is mated}\n");
+        fflush(stdout);
+        gameActive = 0;
+    }
+}
+
+/* ---- CECP feature line ---- */
+
+static void sendFeatures(void)
+{
+    int i, first = 1;
+    printf("feature myname=\"ShogiVar 1.55\" ");
+    printf("variants=\"");
+    for (i = 0; i < NVARIANTS; i++)      /* advertise all 17 variants */
+        { printf("%s%s", first ? "" : ",", VARIANTS[i].xname); first = 0; }
+    printf("\" ");
+    printf("usermove=1 ping=1 setboard=0 sigint=0 sigterm=0 colors=0 draw=0 analyze=0 san=0 debug=1 done=1\n");
+    fflush(stdout);
+}
+
+/* ---- main protocol loop ---- */
+
+static int startsWith(const char *s, const char *p) { return !strncmp(s, p, strlen(p)); }
+
+int main(void)
+{
+    char line[4096];
+
+    setvbuf(stdout, NULL, _IONBF, 0);   /* unbuffered: GUI must see replies immediately */
+    curVariant = &VARIANTS[0];
+
+    while (fgets(line, sizeof line, stdin)) {
+        char *nl = strchr(line, '\n'); if (nl) *nl = '\0';
+        if (line[0] == '\0') continue;
+
+        if (!strcmp(line, "xboard")) { continue; }
+        if (startsWith(line, "protover")) { sendFeatures(); continue; }
+        if (startsWith(line, "accepted") || startsWith(line, "rejected")) continue;
+
+        if (!strcmp(line, "new")) {
+            forceMode = 0;
+            startGame(curVariant);
+            strcpy(enginePlays, "White");   /* CECP: after 'new', engine plays 2nd mover */
+            continue;
+        }
+        if (startsWith(line, "variant")) {
+            const char *nm = line + 7; while (*nm == ' ') nm++;
+            const VariantInfo *v = findVariant(nm);
+            if (v) { startGame(v); if (!forceMode) strcpy(enginePlays, "White"); }
+            else printf("Error (unknown variant): %s\n", nm);
+            continue;
+        }
+        if (!strcmp(line, "force"))  { forceMode = 1; enginePlays[0] = '\0'; continue; }
+        if (!strcmp(line, "go"))     { forceMode = 0; strcpy(enginePlays, Turn); engineMove(); continue; }
+        if (!strcmp(line, "playother")) {
+            forceMode = 0;
+            strcpy(enginePlays, !strcmp(Turn, "Black") ? "White" : "Black");
+            continue;
+        }
+        if (startsWith(line, "ping")) {
+            const char *n = line + 4; while (*n == ' ') n++;
+            printf("pong %s\n", n); fflush(stdout); continue;
+        }
+        if (!strcmp(line, "quit")) break;
+
+        if (!strcmp(line, "moves")) {   /* engine debug extension (XBoard never sends it) */
+            int k;
+            if (!gameActive) { printf("# no game\n"); continue; }
+            buildCache();
+            printf("# %d legal moves for %s:", cacheN, Turn);
+            for (k = 1; k <= cacheN; k++) printf(" %s", cache[k]);
+            printf("\n");
+            continue;
+        }
+
+        /* ignorable session/clock/option commands */
+        if (startsWith(line, "level") || startsWith(line, "st") || startsWith(line, "sd") ||
+            startsWith(line, "time")  || startsWith(line, "otim") || startsWith(line, "result") ||
+            startsWith(line, "post")  || startsWith(line, "nopost") || startsWith(line, "hard") ||
+            startsWith(line, "easy")  || startsWith(line, "random") || startsWith(line, "computer") ||
+            startsWith(line, "name")  || startsWith(line, "rating") || startsWith(line, "ics") ||
+            startsWith(line, "cores") || startsWith(line, "memory") || startsWith(line, "?"))
+            continue;
+
+        {   /* remaining input is treated as a move ("usermove M" or bare "M") */
+            const char *mv = line;
+            int k;
+            if (startsWith(line, "usermove")) { mv = line + 8; while (*mv == ' ') mv++; }
+            if (!gameActive) { printf("Error (no game active): %s\n", line); continue; }
+
+            buildCache();
+            k = matchMove(mv);
+            if (k == 0) { explainIllegal(mv); continue; }
+            applyIndex(k);
+            if (!forceMode) engineMove();
+        }
+    }
+    return 0;
+}
