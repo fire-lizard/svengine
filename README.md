@@ -137,25 +137,53 @@ Move-encoding completeness (the `enc` field in the variant table):
 - The 9 boards with ≤9 ranks and no special pieces (shogi, micro, mini, judkin, whale, tori,
   yari, heian_shogi, sho) encode losslessly as coordinate atoms: `e3e4`, `e3e4+` (promote),
   `P@e5` (drop). Drop labels are unique per piece type (Yari drops three `Y*` pieces).
-- Ranks are 1-based (bottom rank `1`), with ranks ≥10 written as two digits (e.g. `c13c12`
-  on the 13×13 board). This matches XBoard's rule exactly — `common.h` counts ranks from 0
-  *only* on a board of exactly 10 ranks (`ONE = '1' - (BOARD_HEIGHT == 10)`), and no ShogiVar
-  variant has 10 ranks, so every board here is 1-based.
-- The exotic variants (chu, dai, tenjiku, daidai, maka, tai) have **lion two-leg moves,
-  igui (capture-in-place), fire-demon burns and emperor teleports**. ShogiVar stores the
-  intermediate square of a lion move in a separate array (`ExtraCapture[]`), and the engine
-  emits it best-effort as a `from,mid,to` three-square string so distinct lion moves stay
-  distinguishable on the wire. Fully conformant multi-leg notation (a separate `move` line
-  per leg, per HGM's HaChu) is a documented next step; single-square play is correct.
+- The exotic variants (chu, dai, tenjiku, daidai, maka, tai) have **lion two-leg moves and
+  igui (capture-in-place)**, which ShogiVar records with the intermediate square in a separate
+  array (`ExtraCapture[]`). These use HaChu's multi-leg CECP notation (see below).
+- **Fire-demon burns and emperor teleports** are applied correctly on the board but are not
+  separately spelled in the move string — like HaChu, the burn/teleport is a side effect of a
+  move the GUI already knows how to resolve, so the wire move is the ordinary `from`→`to`.
+
+### Multi-leg lion moves (HaChu-conformant)
+
+A lion move that passes through an intermediate square is encoded exactly as H.G. Muller's
+HaChu does (`move.c` / `ParseMove`):
+
+- **Input** (`usermove`): a single line with the legs joined by commas, each leg a full
+  `from``to` pair — `usermove f8f9,f9g10` (step to f9 capturing en route, then to g10). An
+  igui returns to the start square: `usermove f8g8,g8f8`. This is the exact string XBoard's
+  `SendMoveToProgram` puts on the wire.
+- **Output** (engine's move): **one `move` line per leg**, each non-final leg ending in a
+  comma (the continuation marker HaChu emits with `multiLine=1`):
+
+  ```
+  move f8f9,
+  move f9g10
+  ```
+
+The intermediate is emitted for every lion move that has one, so two moves that share a
+`from`/`to` but pass through different squares stay distinguishable (this replaced an earlier
+`from,mid,to` three-square form that also aliased same-endpoint moves). No-capture straight
+2-steps and knight-jumps are plain `from``to` moves, matching HaChu's `NewNonCapture` — only
+en-route captures and igui carry a path.
+
+Ranks are 1-based (bottom rank `1`), with ranks ≥10 written as two digits (e.g. `f9g10`, or
+`c13c12` on the 13×13 board). This matches XBoard's rule exactly — `common.h` counts ranks
+from 0 *only* on a board of exactly 10 ranks (`ONE = '1' - (BOARD_HEIGHT == 10)`), and no
+ShogiVar variant has 10 ranks, so every board here is 1-based.
 
 ## How it works
 
 `buildCache()` generates the legal moves once (`GenCompMoves`) and formats each
 `CompLegal[k]` into a CECP string, caching string↔index. An incoming move is matched by
 normalized string compare to recover `k`, then `applyIndex(k)` plays it. One formatter thus
-serves output, input-matching, and legality, and two moves can never collide because
-distinct moves format to distinct strings. Drop labels are made unique per piece type
-(Yari drops three `Y*` pieces; the initial-letter scheme would alias them).
+serves output, input-matching, and legality. `emitMove()` renders the engine's own move from
+that same cache string, splitting it on commas so a multi-leg lion move goes out one `move`
+line per leg. Moves that differ in effect always format to different strings (a lion's path is
+part of its string); the only strings that can repeat are behaviorally identical moves — the
+same no-capture 2-step ShogiVar happens to generate more than once — so matching the first is
+always correct. Drop labels are made unique per piece type (Yari drops three `Y*` pieces; the
+initial-letter scheme would alias them).
 
 Integration invariants the engine maintains (each was found to silently corrupt results if
 violated):

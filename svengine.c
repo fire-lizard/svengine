@@ -175,7 +175,18 @@ static void buildDropLetters(void)
     }
 }
 
-/* Format CompLegal[k] (+ExtraCapture[k]) into a CECP move string. */
+/* Format CompLegal[k] (+ExtraCapture[k]) into a CECP move string, in HaChu's notation.
+ *
+ * A lion move that passes through an intermediate square (ExtraCapture[k], set by the backend's
+ * CompLion/CompLionPower for every two-leg or igui move) is written as two full legs joined by
+ * a comma -- "<from><mid>,<mid><to>" -- exactly as HaChu's MoveToText does (move.c). emitMove()
+ * later splits this on the comma to send one `move` line per leg (HaChu's multiLine form). An
+ * igui (capture in place) has to == from, so the second leg returns to the start square.
+ *
+ * Keying on ExtraCapture[k].File (the intermediate square is present) rather than .Piece (an
+ * en-route piece was captured) means EVERY two-leg lion move carries its intermediate, matching
+ * HaChu and disambiguating two empty-path two-steps that reach the same square via different
+ * intermediates -- they used to both collapse to "<from><to>" and alias in matchMove(). */
 static void fmtMove(int k, char *out)
 {
     LegalList *m = &CompLegal[k];
@@ -190,12 +201,12 @@ static void fmtMove(int k, char *out)
         n += fmtSquare(m->EndFile, m->EndRank, out + n);
     } else {
         n += fmtSquare(m->StartFile, m->StartRank, out + n);
-        if (ExtraCapture[k].Piece != 0) {
-            /* lion move with an en-route capture: emit two legs
-             * <from>,<intermediate>,<to> so the wire string is unique. */
-            out[n++] = ',';
+        if (ExtraCapture[k].File != 0) {
+            /* lion two-leg / igui: "<from><mid>,<mid><to>" -- close the first leg on the
+             * intermediate, then open the second leg from it. */
             n += fmtSquare(ExtraCapture[k].File, ExtraCapture[k].Rank, out + n);
             out[n++] = ',';
+            n += fmtSquare(ExtraCapture[k].File, ExtraCapture[k].Rank, out + n);
         }
         n += fmtSquare(m->EndFile, m->EndRank, out + n);
         /* promotion: a board move whose piece type changes carries a trailing '+'.
@@ -203,6 +214,23 @@ static void fmtMove(int k, char *out)
         if (abs(m->EndPiece) != abs(m->StartPiece)) out[n++] = '+';
     }
     out[n] = '\0';
+}
+
+/* Send a move to the GUI as one `move` line per leg (HaChu's multiLine convention): a lion
+ * cache string "<from><mid>,<mid><to>" is emitted as
+ *     move <from><mid>,
+ *     move <mid><to>
+ * the trailing comma on each non-final leg being the continuation marker. A plain move (no
+ * comma) is a single line. The final leg carries the promotion '+' if any. */
+static void emitMove(const char *s)
+{
+    const char *c;
+    while ((c = strchr(s, ',')) != NULL) {
+        printf("move %.*s,\n", (int)(c - s), s);
+        s = c + 1;
+    }
+    printf("move %s\n", s);
+    fflush(stdout);
 }
 
 /* ---- move generation + caching ---- */
@@ -546,11 +574,13 @@ static void engineMove(void)
     CompMain();                 /* generate + search + play the best move + flip turn */
 
     if (BestMove >= 1) {
-        /* CompLegal[BestMove] still holds the move we just played
-         * (MakeBestMove clears LegalMoves but not the CompLegal entries) */
-        fmtMove(BestMove, mv);
-        printf("move %s\n", mv);
-        fflush(stdout);
+        /* Emit the string buildCache() formatted BEFORE the search. CompMain() re-runs
+         * GenCompMoves() on the same pre-move position (so cache[BestMove] and the played
+         * CompLegal[BestMove] are the same move), but its ConsiderMove() zeroes ExtraCapture[]
+         * as it walks (backend.c:1813). Re-formatting now would therefore drop a lion move's
+         * intermediate leg; the cached string still has it. */
+        if (BestMove <= cacheN) emitMove(cache[BestMove]);
+        else { fmtMove(BestMove, mv); printf("move %s\n", mv); fflush(stdout); }
     }
     if (GameOver) {
         /* NextTurn2 flipped Turn to the side that is now checkmated */
