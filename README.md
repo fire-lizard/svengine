@@ -202,9 +202,5 @@ violated):
    `feature setup=` + FEN + `piece` (XBetza) definitions, so a GUI must already know each
    board (QBoard does). Adding a `setup`/FEN emitter per variant would make the engine fully
    self-describing; the *move encoding* is already in place.
-2. **Exotic multi-leg notation**: lion two-leg / igui moves are emitted as `from,mid,to`;
-   full CECP conformance (one `move` line per leg, per HGM's HaChu) is the remaining wire
-   step. Fire-demon burns and emperor teleports are applied correctly on the board but are
-   not separately spelled in the move string.
-3. **No time management**: strength is the AI's search width (`Grade`, default Weak =
+2. **No time management**: strength is the AI's search width (`Grade`, default Weak =
    `Level 1`); `level`/`st`/`sd`/`time`/`otim` are accepted and ignored.
