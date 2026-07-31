@@ -156,9 +156,14 @@ STRING ShortScore[4001];
 STRING BlackDrop[3];
 STRING WhiteDrop[3];
 LegalList CompLegal[2001];
-Layout ExtraCapture[2001]; 
+Layout ExtraCapture[2001];
 Layout ECapture[22];
 Layout LionVictim;
+/* [engine] second intermediate square for 3-leg (lion-dog) moves; parallel to
+ * ExtraCapture/ECapture/LionVictim and mirrored at every site those are touched. */
+Layout ExtraCapture2[2001];
+Layout ECapture2[22];
+Layout LionVictim2;
 Piece Pieces[1000]; // TODO how many really?
 INT LowBlack[SZX][SZY];
 INT LowWhite[SZX][SZY];
@@ -1003,6 +1008,10 @@ void CompLion ()
 {
   INT DeadPiece=0;
   CompLionTest = 1;
+  /* record the plain capture-and-stay leg for THIS square: without this,
+   * AddLegalMove reads whatever SeeFile/SeeRank the scan last accepted --
+   * historically duplicating a random earlier move and losing the real one. */
+  SeeFile = NewFile; SeeRank = NewRank;
   AddLegalMove();
   DeadPiece = Squares[NewFile][NewRank];
   Squares[NewFile][NewRank] = Squares[InitFile][InitRank];
@@ -1015,6 +1024,9 @@ void CompLion ()
 		ExtraCapture[LegalMoves].Piece = DeadPiece;
 		ExtraCapture[LegalMoves].File = NewFile;
 		ExtraCapture[LegalMoves].Rank = NewRank;
+		ExtraCapture2[LegalMoves].Piece = 0;
+		ExtraCapture2[LegalMoves].File = 0;
+		ExtraCapture2[LegalMoves].Rank = 0;
 	    }
 	}
     } // Next XXX;
@@ -1027,6 +1039,7 @@ void CompLionPower ()
 {
   INT WWW=0, DeadPiece=0;
   CompLionTest = 1;
+  SeeFile = NewFile; SeeRank = NewRank;   /* same stale-SeeFile fix as CompLion */
   AddLegalMove();
   DeadPiece = Squares[NewFile][NewRank];
   Squares[NewFile][NewRank] = Squares[InitFile][InitRank];
@@ -1040,10 +1053,166 @@ void CompLionPower ()
 	    ExtraCapture[LegalMoves].Piece = DeadPiece;
 	    ExtraCapture[LegalMoves].File = NewFile;
 	    ExtraCapture[LegalMoves].Rank = NewRank;
+	    ExtraCapture2[LegalMoves].Piece = 0;
+	    ExtraCapture2[LegalMoves].File = 0;
+	    ExtraCapture2[LegalMoves].Rank = 0;
 	}
     }
   } // Next WWW;
   Squares[InitFile][InitRank] = Squares[NewFile][NewRank];
+  Squares[NewFile][NewRank] = DeadPiece;
+}
+
+/* [engine] Multi-leg step sequences for the pieces QBoard lets chain single steps:
+ * Lion Dog, Furious Fiend, Great Elephant, Teaching King (daidai/maka/tai). The .dat
+ * models the first three as plain sliders and gates Teaching King out of CompLion, so
+ * the engine had no 2-/3-leg representation for them. Generate: leg1 = adjacent enemy
+ * capture; leg2 = any adjacent square (2-leg fan, skipped for 'L' pieces whose CompLion
+ * already emits it); if leg2 also captures, leg3 = any adjacent square (3-leg fan).
+ * End==Start igui forms arise naturally because the origin is emptied while simulating.
+ * Multi-leg moves never promote (EndPiece==StartPiece, no '+'), matching both
+ * AddLionMove precedent and QBoard, which sends and applies them plus-less.
+ * ponytail: first leg is a 1-step only - QBoard's jump-first-leg doubles (distance-2
+ * first click) are not generated here, the same pre-existing gap ShogiVar's own Lion has. */
+void CompLionDog ()
+{
+  INT M1F=0, M1R=0, M2F=0, M2R=0, DF=0, DR=0, Dead1=0, Dead2=0, TwoLeg=0, Mover=0, J=0, S2=0, DX=0, DY=0, IsGE=0;
+  const char *LDName = Pieces[abs(Squares[InitFile][InitRank])].Name;
+  if(strcmp(LDName, "Lion Dog") && strcmp(LDName, "Furious Fiend") && strcmp(LDName, "Great Elephant") && strcmp(LDName, "Teaching King") ) return;
+  Mover = Squares[InitFile][InitRank];
+  TwoLeg = (Pieces[abs(Mover)].special != 'L');
+  IsGE = !strcmp(LDName, "Great Elephant");
+  for(M1R = InitRank - 1; M1R <= InitRank + 1; M1R++) {
+    for(M1F = InitFile - 1; M1F <= InitFile + 1; M1F++) {
+	if(M1F <= 0 || M1F > BoardSizeX || M1R <= 0 || M1R > BoardSizeY ) continue;
+	if(M1F == InitFile && M1R == InitRank ) continue;
+	if(Squares[M1F][M1R] == 0 || Sgn(Squares[M1F][M1R]) == Sgn(Mover) ) continue;
+	Dead1 = Squares[M1F][M1R];
+	Squares[M1F][M1R] = Mover;
+	Squares[InitFile][InitRank] = 0;
+	NewFile = M1F; NewRank = M1R;
+	for(M2R = M1R - 2; M2R <= M1R + 2; M2R++) {
+	    for(M2F = M1F - 2; M2F <= M1F + 2; M2F++) {
+		if(M2F <= 0 || M2F > BoardSizeX || M2R <= 0 || M2R > BoardSizeY ) continue;
+		if(Squares[M2F][M2R] != 0 && Sgn(Squares[M2F][M2R]) == Sgn(Mover) ) continue;
+		S2 = abs(M2F - M1F); if(abs(M2R - M1R) > S2 ) S2 = abs(M2R - M1R);
+		DX = abs(M2F - InitFile); DY = abs(M2R - InitRank);
+		/* 2-leg landings: adjacent ones for the non-'L' trio (CompLion covers Furious
+		 * Fiend's), plus Chebyshev-2 second legs for all four (QBoard's second click may
+		 * be a jump), kept within the piece's reach from the origin (rings 1-2 or a
+		 * straight/diagonal 3-square). */
+		if((TwoLeg || S2 == 2) && LegalMoves < 2000 &&
+		   ((DX <= 2 && DY <= 2) || ((DX == 0 || DY == 0 || DX == DY) && DX <= 3 && DY <= 3)) ) {
+		    XXX = M2F; YYY = M2R;
+		    AddLionMove();
+		    ExtraCapture[LegalMoves].Piece = Dead1;
+		    ExtraCapture[LegalMoves].File = M1F;
+		    ExtraCapture[LegalMoves].Rank = M1R;
+		    ExtraCapture2[LegalMoves].Piece = 0;
+		    ExtraCapture2[LegalMoves].File = 0;
+		    ExtraCapture2[LegalMoves].Rank = 0;
+		}
+		if(S2 != 1 || Squares[M2F][M2R] == 0 ) continue;   /* triples are three 1-steps */
+		Dead2 = Squares[M2F][M2R];
+		Squares[M2F][M2R] = Mover;
+		Squares[M1F][M1R] = 0;
+		NewFile = M2F; NewRank = M2R;
+		for(DR = M2R - 1; DR <= M2R + 1; DR++) {
+		    for(DF = M2F - 1; DF <= M2F + 1; DF++) {
+			if(DF <= 0 || DF > BoardSizeX || DR <= 0 || DR > BoardSizeY ) continue;
+			if(Squares[DF][DR] != 0 && Sgn(Squares[DF][DR]) == Sgn(Mover) ) continue;
+			if(LegalMoves >= 2000 ) continue;
+			XXX = DF; YYY = DR;
+			AddLionMove();
+			ExtraCapture[LegalMoves].Piece = Dead1;
+			ExtraCapture[LegalMoves].File = M1F;
+			ExtraCapture[LegalMoves].Rank = M1R;
+			ExtraCapture2[LegalMoves].Piece = Dead2;
+			ExtraCapture2[LegalMoves].File = M2F;
+			ExtraCapture2[LegalMoves].Rank = M2R;
+		    } // Next DF;
+		} // Next DR;
+		Squares[M1F][M1R] = Mover;
+		Squares[M2F][M2R] = Dead2;
+		NewFile = M1F; NewRank = M1R;
+	    } // Next M2F;
+	} // Next M2R;
+	Squares[InitFile][InitRank] = Mover;
+	Squares[M1F][M1R] = Dead1;
+    } // Next M1F;
+  } // Next M1R;
+  /* jump-capture first leg: QBoard also lets these pieces open with a straight
+   * Chebyshev-2 jump onto an enemy, then one adjacent step (a double only --
+   * QBoard's jump-first flow never offers a third leg). 'L' pieces get the
+   * equivalent from CompLionJump via Lion(). */
+  if(TwoLeg ) {
+    static const INT JOFF[8][2] = { {2,0},{-2,0},{0,2},{0,-2},{2,2},{2,-2},{-2,2},{-2,-2} };
+    for(J = 0; J < 8; J++) {
+	M1F = InitFile + JOFF[J][0]; M1R = InitRank + JOFF[J][1];
+	if(M1F <= 0 || M1F > BoardSizeX || M1R <= 0 || M1R > BoardSizeY ) continue;
+	if(Squares[M1F][M1R] == 0 || Sgn(Squares[M1F][M1R]) == Sgn(Mover) ) continue;
+	/* Great Elephant rays hop over enemies but are BLOCKED by a friendly piece
+	 * on the jumped square (CheckLionDirection); Lion Dog / Teaching King jump freely */
+	if(IsGE && Squares[InitFile + JOFF[J][0] / 2][InitRank + JOFF[J][1] / 2] != 0 &&
+	   Sgn(Squares[InitFile + JOFF[J][0] / 2][InitRank + JOFF[J][1] / 2]) == Sgn(Mover) ) continue;
+	Dead1 = Squares[M1F][M1R];
+	Squares[M1F][M1R] = Mover;
+	Squares[InitFile][InitRank] = 0;
+	NewFile = M1F; NewRank = M1R;
+	for(M2R = M1R - 1; M2R <= M1R + 1; M2R++) {
+	    for(M2F = M1F - 1; M2F <= M1F + 1; M2F++) {
+		if(M2F <= 0 || M2F > BoardSizeX || M2R <= 0 || M2R > BoardSizeY ) continue;
+		if(Squares[M2F][M2R] != 0 && Sgn(Squares[M2F][M2R]) == Sgn(Mover) ) continue;
+		if(LegalMoves >= 2000 ) continue;
+		XXX = M2F; YYY = M2R;
+		AddLionMove();
+		ExtraCapture[LegalMoves].Piece = Dead1;
+		ExtraCapture[LegalMoves].File = M1F;
+		ExtraCapture[LegalMoves].Rank = M1R;
+		ExtraCapture2[LegalMoves].Piece = 0;
+		ExtraCapture2[LegalMoves].File = 0;
+		ExtraCapture2[LegalMoves].Rank = 0;
+	    } // Next M2F;
+	} // Next M2R;
+	Squares[InitFile][InitRank] = Mover;
+	Squares[M1F][M1R] = Dead1;
+    } // Next J;
+  }
+}
+
+/* [engine] jump-capture first leg for FURIOUS FIEND only (the one 'L' piece in
+ * QBoard's jump-first quartet -- a plain Lion's or Buddhist Spirit's distance-2
+ * capture ends its move). Entry from Lion()'s 5x5 scan with (NewFile,NewRank) =
+ * the distance-2 enemy square. Landings stay within the Fiend's reach from the
+ * origin: rings 1-2 or a straight/diagonal 3-square (its 3-jumps). No
+ * CompLionTest here: the plain jump-capture A->B must still be recorded by the
+ * caller's LookMove. */
+void CompLionJump ()
+{
+  INT JF=0, JR=0, DX=0, DY=0, DeadPiece=0, Mover=0;
+  Mover = Squares[InitFile][InitRank];
+  if(Squares[NewFile][NewRank] == 0 || Sgn(Squares[NewFile][NewRank]) == Sgn(Mover) ) return;
+  DeadPiece = Squares[NewFile][NewRank];
+  Squares[NewFile][NewRank] = Mover;
+  Squares[InitFile][InitRank] = 0;
+  for(JR = NewRank - 1; JR <= NewRank + 1; JR++) {
+    for(JF = NewFile - 1; JF <= NewFile + 1; JF++) {
+	if(JF <= 0 || JF > BoardSizeX || JR <= 0 || JR > BoardSizeY ) continue;
+	DX = abs(JF - InitFile); DY = abs(JR - InitRank);
+	if((DX > 2 || DY > 2) && !((DX == 0 || DY == 0 || DX == DY) && DX <= 3 && DY <= 3) ) continue;
+	if(Squares[JF][JR] != 0 && Sgn(Squares[JF][JR]) == Sgn(Mover) ) continue;
+	if(LegalMoves >= 2000 ) continue;
+	XXX = JF; YYY = JR;
+	AddLionMove();
+	ExtraCapture[LegalMoves].Piece = DeadPiece;
+	ExtraCapture[LegalMoves].File = NewFile;
+	ExtraCapture[LegalMoves].Rank = NewRank;
+	ExtraCapture2[LegalMoves].Piece = 0;
+	ExtraCapture2[LegalMoves].File = 0;
+	ExtraCapture2[LegalMoves].Rank = 0;
+    } // Next CF;
+  } // Next CR;
+  Squares[InitFile][InitRank] = Mover;
   Squares[NewFile][NewRank] = DeadPiece;
 }
 
@@ -1183,7 +1352,13 @@ void MakeBestMove ()
     MakeDrop();
     DropTest = 0;
   } else {
-    if(Pieces[abs(Squares[InitFile][InitRank])].special == 'L' || !strcmp(Pieces[abs(Squares[InitFile][InitRank])].Name, "Horned Falcon") || !strcmp(Pieces[abs(Squares[InitFile][InitRank])].Name, "Soaring Eagle") ) Legal[InitFile][InitRank] = 1;
+    if(Pieces[abs(Squares[InitFile][InitRank])].special == 'L' || !strcmp(Pieces[abs(Squares[InitFile][InitRank])].Name, "Horned Falcon") || !strcmp(Pieces[abs(Squares[InitFile][InitRank])].Name, "Soaring Eagle") ||
+       !strcmp(Pieces[abs(Squares[InitFile][InitRank])].Name, "Lion Dog") || !strcmp(Pieces[abs(Squares[InitFile][InitRank])].Name, "Great Elephant") || !strcmp(Pieces[abs(Squares[InitFile][InitRank])].Name, "Teaching King") ) Legal[InitFile][InitRank] = 1;
+    /* [engine] a multi-leg destination may sit outside the piece's normal move set
+     * (e.g. beyond the square its slider ray stops on), so mark it like the Emperor
+     * pre-mark above -- FormDrop/PicDrop refuse unmarked destinations. Preserve a
+     * CheckBurn mark (3): a Tenjiku lion landing beside a Fire Demon must still burn. */
+    if(LionVictim.Piece != 0 && Legal[File][Rank] != 3 ) Legal[File][Rank] = 1;
     I = Grafix[InitFile][InitRank];
     if(Squares[File][Rank] == 0 ) {
 	FormDrop();
@@ -1192,7 +1367,9 @@ void MakeBestMove ()
 	PicDrop();
     }
   }
-  if(Taken == 1 && (!strcmp(Choice, "DaiDai") || !strcmp(Choice, "Maka") || !strcmp(Choice, "Tai")) ) {
+  /* [engine] multi-leg moves never promote: fmtMove emitted no '+' (EndPiece==StartPiece)
+   * and QBoard applies them plus-less, so promoting here would desync the two boards. */
+  if(Taken == 1 && LionVictim.Piece == 0 && (!strcmp(Choice, "DaiDai") || !strcmp(Choice, "Maka") || !strcmp(Choice, "Tai")) ) {
     I = Grafix[File][Rank];
     Promote();
   } else {
@@ -1568,6 +1745,7 @@ void ConsiderMove ()
 	BestTally[BB] = -999999;
 	OldKingTally[BB] = 0;
 	ECapture[BB].Piece = 0;
+	ECapture2[BB].Piece = 0;
     } // Next BB;
   }
   MakeMap();
@@ -1626,6 +1804,7 @@ void ConsiderMove ()
     FindInfluence();
     if(InitFile != 0 ) Squares[InitFile][InitRank] = 0;
     if(ExtraCapture[AA].Piece != 0 ) Squares[ExtraCapture[AA].File][ExtraCapture[AA].Rank] = 0;
+    if(ExtraCapture2[AA].Piece != 0 ) Squares[ExtraCapture2[AA].File][ExtraCapture2[AA].Rank] = 0;
     Squares[CompFile][CompRank] = CompLegal[AA].EndPiece;
     Evaluate = 1;
     for(PP = 1; PP <= Changed; PP++) {
@@ -1644,7 +1823,11 @@ void ConsiderMove ()
 		if(Squares[EE][DD] == 1 || (Squares[EE][DD] > 1 && !strcmp(Pieces[abs(Squares[EE][DD])].Name, "Emperor")) || (Squares[EE][DD] > 0 && BlackKing == 1 && (!strcmp(Pieces[abs(Squares[EE][DD])].Name, "Crown Prince") || !strcmp(Pieces[abs(Squares[EE][DD])].Name, "Prince"))) ) BlackTally = BlackTally + 9999;
 		if(Squares[EE][DD] == -1 || (Squares[EE][DD] < -1 && !strcmp(Pieces[abs(Squares[EE][DD])].Name, "Emperor")) || (Squares[EE][DD] < 0 && WhiteKing == 1 && (!strcmp(Pieces[abs(Squares[EE][DD])].Name, "Crown Prince") || !strcmp(Pieces[abs(Squares[EE][DD])].Name, "Prince"))) ) WhiteTally = WhiteTally + 9999;
 	    }
-	    if(ExtraCapture[AA].Piece == 0 || ExtraCapture[AA].File != EE || ExtraCapture[AA].Rank != DD ) {
+	    /* always tally the destination: an A->B->C->B triple ENDS on the first victim's
+	     * square, where the mover now stands -- excluding it would score the mover as lost */
+	    if((EE == CompFile && DD == CompRank) ||
+	       ((ExtraCapture[AA].Piece == 0 || ExtraCapture[AA].File != EE || ExtraCapture[AA].Rank != DD) &&
+	        (ExtraCapture2[AA].Piece == 0 || ExtraCapture2[AA].File != EE || ExtraCapture2[AA].Rank != DD)) ) {
 		if(Squares[EE][DD] < 0 ) WhiteTally = WhiteTally + (Pieces[abs(Squares[EE][DD])].Value * 10);
 		if(Squares[EE][DD] > 0 ) BlackTally = BlackTally + (Pieces[abs(Squares[EE][DD])].Value * 10);
 	    }
@@ -1786,8 +1969,12 @@ void ConsiderMove ()
 		    LionVictim.Piece = ExtraCapture[AA].Piece;
 		    LionVictim.File = ExtraCapture[AA].File;
 		    LionVictim.Rank = ExtraCapture[AA].Rank;
+		    LionVictim2.Piece = ExtraCapture2[AA].Piece;
+		    LionVictim2.File = ExtraCapture2[AA].File;
+		    LionVictim2.Rank = ExtraCapture2[AA].Rank;
 		} else {
 		    LionVictim.Piece = 0;
+		    LionVictim2.Piece = 0;
 		}
 	    }
 	    if(!strcmp(Turn, "Black") && BlackTally - WhiteTally + KingTally[AA] > BestTally[1] ) {
@@ -1796,8 +1983,12 @@ void ConsiderMove ()
 		    LionVictim.Piece = ExtraCapture[AA].Piece;
 		    LionVictim.File = ExtraCapture[AA].File;
 		    LionVictim.Rank = ExtraCapture[AA].Rank;
+		    LionVictim2.Piece = ExtraCapture2[AA].Piece;
+		    LionVictim2.File = ExtraCapture2[AA].File;
+		    LionVictim2.Rank = ExtraCapture2[AA].Rank;
 		} else {
 		    LionVictim.Piece = 0;
+		    LionVictim2.Piece = 0;
 		}
 	    }
 	} else {
@@ -1811,6 +2002,7 @@ void ConsiderMove ()
     }
     RestoreMap();
     ExtraCapture[AA].Piece = 0;
+    ExtraCapture2[AA].Piece = 0;
   } // Next AA;
 
 }
@@ -2472,6 +2664,14 @@ void FindInfluence ()
 	if(Pieces[abs(Squares[File][Rank])].Range != 0 ) ClearInfo();
     } // Next LL;
   }
+  if(ExtraCapture2[AA].Piece != 0 ) {
+    File = ExtraCapture2[AA].File; Rank = ExtraCapture2[AA].Rank;  ClearInfo();
+    for(LL = 1; LL <= Attacker[ExtraCapture2[AA].File][ExtraCapture2[AA].Rank]; LL++) {
+	File = BanMap[ExtraCapture2[AA].File][ExtraCapture2[AA].Rank].Info[LL].File;
+	Rank = BanMap[ExtraCapture2[AA].File][ExtraCapture2[AA].Rank].Info[LL].Rank;
+	if(Pieces[abs(Squares[File][Rank])].Range != 0 ) ClearInfo();
+    } // Next LL;
+  }
   for(LL = 1; LL <= Attacker[InitFile][InitRank]; LL++) {
     File = BanMap[InitFile][InitRank].Info[LL].File;
     Rank = BanMap[InitFile][InitRank].Info[LL].Rank;
@@ -2604,20 +2804,34 @@ void FormDrop ()
 	if(!strcmp(Pieces[abs(Squares[File][Rank])].Name, "Emperor") && Squares[File][Rank] < 0 ) { WhiteEmpX = File; WhiteEmpY = Rank; }
 	Score[TurnCount].PosEnd = (Rank * (BoardSizeX + 1)) + File;
 	Score[TurnCount].IDEnd = Squares[File][Rank];
-	if(LionVictim.Piece != 0 ) {
+	/* [engine] a 3-leg move may END on the first victim's square (A->B->C->B); the
+	 * destination path already handled that capture, so the victim block stands down. */
+	if(LionVictim.Piece != 0 && (LionVictim.File != File || LionVictim.Rank != Rank) ) {
 	    Captures[TurnCount].number = Captures[TurnCount].number + 1;
 	    Captures[TurnCount].Positions[Captures[TurnCount].number] = (LionVictim.Rank * (BoardSizeX + 1)) + LionVictim.File;
 	    Captures[TurnCount].PieceNum[Captures[TurnCount].number] = Squares[LionVictim.File][LionVictim.Rank];
 	    Taken = 1;
 	}
+	if(LionVictim2.Piece != 0 ) {
+	    Captures[TurnCount].number = Captures[TurnCount].number + 1;
+	    Captures[TurnCount].Positions[Captures[TurnCount].number] = (LionVictim2.Rank * (BoardSizeX + 1)) + LionVictim2.File;
+	    Captures[TurnCount].PieceNum[Captures[TurnCount].number] = Squares[LionVictim2.File][LionVictim2.Rank];
+	    Taken = 1;
+	}
 	Grafix[File][Rank] = I;
 	if(InitFile != File || InitRank != Rank ) Grafix[InitFile][InitRank] = -1;
 	if(InitFile != File || InitRank != Rank ) Squares[InitFile][InitRank] = 0;
-	if(LionVictim.Piece != 0 ) {
+	if(LionVictim.Piece != 0 && (LionVictim.File != File || LionVictim.Rank != Rank) ) {
 	    Squares[LionVictim.File][LionVictim.Rank] = 0;
 	    Board.showpic[Grafix[LionVictim.File][LionVictim.Rank]].Visible = False;
 	    MOVE(1, Board.showpic[Grafix[LionVictim.File][LionVictim.Rank]], 0, 0);
 	    Grafix[LionVictim.File][LionVictim.Rank] = -1;
+	}
+	if(LionVictim2.Piece != 0 ) {
+	    Squares[LionVictim2.File][LionVictim2.Rank] = 0;
+	    Board.showpic[Grafix[LionVictim2.File][LionVictim2.Rank]].Visible = False;
+	    MOVE(1, Board.showpic[Grafix[LionVictim2.File][LionVictim2.Rank]], 0, 0);
+	    Grafix[LionVictim2.File][LionVictim2.Rank] = -1;
 	}
 	if(Legal[File][Rank] == 3 ) {
 	    Score[TurnCount].IDEnd = 0;
@@ -2943,7 +3157,9 @@ void Lion ()
 			Board.FillColor = 0xFF0000;
 			NewRank = Y; NewFile = X;
 			if(!strcmp(Choice, "Tenjiku") ) CheckBurn();
-			if(LegalMoves > 0 && Squares[X][Y] != 0 && strcmp(Pieces[abs(Squares[InitFile][InitRank])].Name, "Teaching King") ) {
+			/* LegalMoves>0 guard dropped: it only shielded the stale-SeeFile read
+			 * (fixed in CompLion) and cost the FIRST scanned piece its lion moves */
+			if(Squares[X][Y] != 0 && strcmp(Pieces[abs(Squares[InitFile][InitRank])].Name, "Teaching King") ) {
 			    if(Evaluate == 0 && CompMove == 1 && Influence != 1 ) CompLion();
 			    Legal[X][Y] = 1;
 			} else {
@@ -2957,6 +3173,12 @@ void Lion ()
 			}
 			Board.FillColor = 0xFFFF00;
 			if(!strcmp(Choice, "Tenjiku") ) CheckBurn();
+			/* jump-first doubles exist only for QBoard's quartet; of the 'L' pieces
+			 * that reach here, that is Furious Fiend alone -- a plain Lion's (or
+			 * Buddhist Spirit's) distance-2 capture ENDS its move. */
+			if(Squares[X][Y] != 0 && !strcmp(Pieces[abs(Squares[InitFile][InitRank])].Name, "Furious Fiend") ) {
+			    if(Evaluate == 0 && CompMove == 1 && Influence != 1 && ProtectLion != 1 ) CompLionJump();
+			}
 		    }
 		    if(SeeMove == 1 && ProtectLion != 1 && CompLionTest != 1 && Legal[X][Y] > 0 ) { SeeFile = X; SeeRank = Y; LookMove(); }
 		    ProtectLion = 0; CompLionTest = 0;
@@ -3051,7 +3273,7 @@ void LionPower ()
 	    if(K == 1 ) {
 		Board.FillColor = 0xFF0000;
 		if(!strcmp(Choice, "Tenjiku") ) CheckBurn();
-		if(LegalMoves > 0 && Squares[NewFile][NewRank] != 0 ) {
+		if(Squares[NewFile][NewRank] != 0 ) {
 		    if(CompMove == 1 && Evaluate == 0 && Influence != 1 ) CompLionPower();
 		    Legal[NewFile][NewRank] = 1;
 		} else {
@@ -3256,6 +3478,9 @@ void LookAhead ()
     LionVictim.Piece = ECapture[BestMove].Piece;
     LionVictim.File = ECapture[BestMove].File;
     LionVictim.Rank = ECapture[BestMove].Rank;
+    LionVictim2.Piece = ECapture2[BestMove].Piece;
+    LionVictim2.File = ECapture2[BestMove].File;
+    LionVictim2.Rank = ECapture2[BestMove].Rank;
   }
 }
 
@@ -3644,6 +3869,7 @@ void NextTurn2 ()
 {
   INT OrigSeeMove=0;
   LionVictim.Piece = 0;
+  LionVictim2.Piece = 0;
   if(!strcmp(Computer, Turn) ) SeeMove = FirstSeeMove;
   if(Eval == 1 ) sprintf(Board.Caption, "%-90sEvaluation: %d", Cap, Int(BestTally[1]));
   MakeMove = 0; Dropped = 0; NoPro = 0; LionPro = 0; CompMove = 0; Evaluate = 0;
@@ -3889,10 +4115,15 @@ void PicDrop ()
 		Captures[TurnCount].Positions[Captures[TurnCount].number] = (Rank * (BoardSizeX + 1)) + File;
 
 		Captures[TurnCount].PieceNum[Captures[TurnCount].number] = Squares[File][Rank];
-		if(LionVictim.Piece != 0 ) {
+		if(LionVictim.Piece != 0 && (LionVictim.File != File || LionVictim.Rank != Rank) ) {
 		    Captures[TurnCount].number = Captures[TurnCount].number + 1;
 		    Captures[TurnCount].Positions[Captures[TurnCount].number] = (LionVictim.Rank * (BoardSizeX + 1)) + LionVictim.File;
 		    Captures[TurnCount].PieceNum[Captures[TurnCount].number] = Squares[LionVictim.File][LionVictim.Rank];
+		}
+		if(LionVictim2.Piece != 0 && (LionVictim2.File != File || LionVictim2.Rank != Rank) ) {
+		    Captures[TurnCount].number = Captures[TurnCount].number + 1;
+		    Captures[TurnCount].Positions[Captures[TurnCount].number] = (LionVictim2.Rank * (BoardSizeX + 1)) + LionVictim2.File;
+		    Captures[TurnCount].PieceNum[Captures[TurnCount].number] = Squares[LionVictim2.File][LionVictim2.Rank];
 		}
 		Board.showpic[NewIndex].Visible = False;
 		MOVE(1, Board.showpic[NewIndex], 0, 0);
@@ -3920,11 +4151,17 @@ void PicDrop ()
 			}
 			Board.showpic[I].Visible = True;
 			if(InitFile != File || InitRank != Rank ) Squares[InitFile][InitRank] = 0;
-			if(LionVictim.Piece != 0 ) {
+			if(LionVictim.Piece != 0 && (LionVictim.File != File || LionVictim.Rank != Rank) ) {
 			    Squares[LionVictim.File][LionVictim.Rank] = 0;
 			    Board.showpic[Grafix[LionVictim.File][LionVictim.Rank]].Visible = False;
 			    MOVE(1, Board.showpic[Grafix[LionVictim.File][LionVictim.Rank]], 0, 0);
 			    Grafix[LionVictim.File][LionVictim.Rank] = -1;
+			}
+			if(LionVictim2.Piece != 0 && (LionVictim2.File != File || LionVictim2.Rank != Rank) ) {
+			    Squares[LionVictim2.File][LionVictim2.Rank] = 0;
+			    Board.showpic[Grafix[LionVictim2.File][LionVictim2.Rank]].Visible = False;
+			    MOVE(1, Board.showpic[Grafix[LionVictim2.File][LionVictim2.Rank]], 0, 0);
+			    Grafix[LionVictim2.File][LionVictim2.Rank] = -1;
 			}
 		    }
 		}
@@ -4244,6 +4481,9 @@ void ReorderMoves ()
 		    ECapture[YY + 1].Piece = ECapture[YY].Piece;
 		    ECapture[YY + 1].File = ECapture[YY].File;
 		    ECapture[YY + 1].Rank = ECapture[YY].Rank;
+		    ECapture2[YY + 1].Piece = ECapture2[YY].Piece;
+		    ECapture2[YY + 1].File = ECapture2[YY].File;
+		    ECapture2[YY + 1].Rank = ECapture2[YY].Rank;
 		}
 	    } // Next YY;
 	    BestTally[XX] = BestTally[Level + 1];
@@ -4258,6 +4498,9 @@ void ReorderMoves ()
 		ECapture[XX].Piece = ExtraCapture[BestMove].Piece;
 		ECapture[XX].File = ExtraCapture[BestMove].File;
 		ECapture[XX].Rank = ExtraCapture[BestMove].Rank;
+		ECapture2[XX].Piece = ExtraCapture2[BestMove].Piece;
+		ECapture2[XX].File = ExtraCapture2[BestMove].File;
+		ECapture2[XX].Rank = ExtraCapture2[BestMove].Rank;
 	    }
 	    return;
 	}
@@ -6015,6 +6258,7 @@ void Validate ()
     if(!strcmp(Pieces[abs(Squares[InitFile][InitRank])].Name, "Teaching King") && TeachVer == 2 ) {
 	if(LionPiece == I ) Lion(); else TeachingKing();
     }
+    if(Evaluate == 0 && CompMove == 1 && Influence != 1 && LionPiece != I ) CompLionDog();
   }
 }
 

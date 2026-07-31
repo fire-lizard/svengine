@@ -40,6 +40,8 @@ extern INT Squares[SZX][SZY], Grafix[SZX][SZY];
 extern LegalList CompLegal[2001];
 extern Layout ExtraCapture[2001];
 extern Layout LionVictim;
+extern Layout ExtraCapture2[2001];  /* second intermediate of a 3-leg move */
+extern Layout LionVictim2;
 extern INT BestMove, CompMove, Evaluate, Influence, EndMove, LionPiece;
 extern INT Loading, GameOver, Drop, Capture, Reload, Suggest, LookMate, PieceNum;
 extern INT ShowLast, Eval, Notate, Timing, AutoPromote, SeeMove, Level;
@@ -119,8 +121,10 @@ static int   forceMode  = 1;      /* CECP starts in force mode until "new"/"go" 
 static char  enginePlays[8] = ""; /* "Black" / "White" / "" (nobody) */
 static int   gameActive = 0;
 
-/* move cache: cache[k] is the CECP string for CompLegal[k], 1..cacheN */
-static char  cache[2001][20];
+/* move cache: cache[k] is the CECP string for CompLegal[k], 1..cacheN.
+ * Worst case is a 3-leg move on a 25-rank board: 6 squares x 3 chars + 2 commas
+ * + '+' + NUL = 22 chars, so 28 leaves slack. */
+static char  cache[2001][28];
 static int   cacheN = 0;
 
 /* ---- coordinate formatting (XBoard ONE/AAA convention) ---- */
@@ -207,6 +211,12 @@ static void fmtMove(int k, char *out)
             n += fmtSquare(ExtraCapture[k].File, ExtraCapture[k].Rank, out + n);
             out[n++] = ',';
             n += fmtSquare(ExtraCapture[k].File, ExtraCapture[k].Rank, out + n);
+            if (ExtraCapture2[k].File != 0) {
+                /* 3-leg: "<from><mid1>,<mid1><mid2>,<mid2><to>" */
+                n += fmtSquare(ExtraCapture2[k].File, ExtraCapture2[k].Rank, out + n);
+                out[n++] = ',';
+                n += fmtSquare(ExtraCapture2[k].File, ExtraCapture2[k].Rank, out + n);
+            }
         }
         n += fmtSquare(m->EndFile, m->EndRank, out + n);
         /* promotion: a board move whose piece type changes carries a trailing '+'.
@@ -254,17 +264,20 @@ static void buildCache(void)
      * and applyIndex would feed the stale square to LionVictim and delete an innocent piece.
      * Clear it up front so only this generation's real lion legs remain. */
     memset(ExtraCapture, 0, sizeof ExtraCapture);
+    memset(ExtraCapture2, 0, sizeof ExtraCapture2);
     GenCompMoves();              /* fills CompLegal[1..LegalMoves], ExtraCapture[], Comp[]=Squares */
     resetSearchFlags();
     cacheN = LegalMoves;
     for (k = 1; k <= cacheN; k++) fmtMove(k, cache[k]);
 }
 
-/* case/space-insensitive-ish normalisation of an incoming move string */
+/* case/space-insensitive-ish normalisation of an incoming move string.
+ * Output is capped at 27 chars + NUL (callers pass 28-byte buffers); any legal
+ * move string is <= 22 chars, so truncation only ever hits junk input. */
 static void normalize(const char *in, char *out)
 {
     int j = 0;
-    while (*in) {
+    while (*in && j < 27) {
         char c = *in++;
         if (c == ' ' || c == '\t' || c == '\r' || c == '\n') continue;
         if (c == 'x' || c == 'X' || c == '-') continue;   /* tolerate 7g-7f / e2xe4 */
@@ -273,10 +286,27 @@ static void normalize(const char *in, char *out)
     out[j] = '\0';
 }
 
+/* like normalize() but strips only whitespace -- 'x' is a real FILE letter on
+ * Tai's 25-wide board, so the lenient pass can alias distinct moves there */
+static void stripSpace(const char *in, char *out)
+{
+    int j = 0;
+    while (*in && j < 27) {
+        char c = *in++;
+        if (c != ' ' && c != '\t' && c != '\r' && c != '\n') out[j++] = c;
+    }
+    out[j] = '\0';
+}
+
 /* return the CompLegal index matching s, or 0 if none */
 static int matchMove(const char *s)
 {
-    char want[24], have[24]; int k;
+    char want[28], have[28]; int k;
+    /* exact pass first: QBoard echoes fmtMove's own format verbatim, and only the
+     * exact pass is immune to the 'x'-stripping aliasing above */
+    stripSpace(s, want);
+    for (k = 1; k <= cacheN; k++)
+        if (!strcmp(want, cache[k])) return k;
     normalize(s, want);
     for (k = 1; k <= cacheN; k++) {
         normalize(cache[k], have);
@@ -429,6 +459,9 @@ static int applyIndex(int k)
     LionVictim.Piece = ExtraCapture[k].Piece;   /* mandatory for lion en-route capture */
     LionVictim.File  = ExtraCapture[k].File;
     LionVictim.Rank  = ExtraCapture[k].Rank;
+    LionVictim2.Piece = ExtraCapture2[k].Piece;
+    LionVictim2.File  = ExtraCapture2[k].File;
+    LionVictim2.Rank  = ExtraCapture2[k].Rank;
     resetSearchFlags();
     MakeBestMove();                             /* plays it, flips turn via NextTurn2 */
     return strcmp(was, Turn) != 0;
@@ -542,7 +575,7 @@ static void startGame(const VariantInfo *v)
 
 static void engineMove(void)
 {
-    char mv[24];
+    char mv[28];
     if (!gameActive) return;
     if (GameOver) {
         /* The game is already over on entry: the opponent's last move (or pass) checkmated us
