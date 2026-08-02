@@ -155,18 +155,62 @@ static int fmtSquare(int file, int rank, char *out)
     return n;
 }
 
-/* A unique drop letter per droppable piece TYPE (abs piece number). Using the
- * sname's initial alone is not unique -- e.g. Yari Shogi drops Yari Knight/
- * Bishop/Rook, all sname "Y*". Collisions are resolved to the next free letter.
- * The same table formats and matches, so the labels only need to be internally
- * consistent (a GUI-facing FEN piece-to-char map is future work; see README). */
-static char dropLetter[1000];
+/* A drop letter per droppable piece TYPE (abs piece number). The GUI spells a drop with
+ * the variant's own piece letter -- QBoard sends a Wa Shogi Sparrow Pawn as "P@h6" -- so
+ * that is what the label has to be. Deriving it from the sname's initial (the fallback
+ * below) only agrees with the GUI where the initials happen to BE those letters: true for
+ * shogi/mini/judkins/whale/tori, false for Wa, where 11 of the 16 hand pieces came out
+ * wrong. The Sparrow Pawn was labelled 'J' (so "P@h6" was refused as an unknown piece),
+ * and worse, 'C', 'D', 'E', 'G', 'H', 'L', 'V' and 'W' each named a DIFFERENT piece than
+ * the GUI means by them, so those drops silently played the wrong piece.
+ *
+ * DROP_LABELS overrides the fallback where it disagrees with the GUI, keyed by variant +
+ * sname (unique: promoted pieces carry a '+' sname). labels[0] is the letter we emit; the
+ * rest are also accepted from the GUI, because QBoard is not always self-consistent -- it
+ * writes a Judkins Knight as 'Y' but reads only 'N' back, and the reverse for the Yari
+ * Rook, so both directions need both letters. */
+static const struct { const char *choice, *sname, *labels; } DROP_LABELS[] = {
+    /* Wa Shogi -- CrazyWa's letters */
+    { "Wa", "CE",  "E" }, { "Wa", "FFa", "F" }, { "Wa", "BDg", "D" }, { "Wa", "CM",  "M" },
+    { "Wa", "FC",  "C" }, { "Wa", "FGs", "G" }, { "Wa", "LH",  "H" }, { "Wa", "OC",  "O" },
+    { "Wa", "RR",  "R" }, { "Wa", "SP",  "P" }, { "Wa", "SC",  "U" }, { "Wa", "SW",  "S" },
+    { "Wa", "SO",  "L" }, { "Wa", "TFo", "X" }, { "Wa", "VSt", "V" }, { "Wa", "VW",  "W" },
+    /* Yari Shogi -- three "Y*" snames, so two of them were getting a bumped letter */
+    { "Yari", "YR", "RY" }, { "Yari", "YB", "B" }, { "Yari", "YN", "N" },
+    /* Knight: 'Y' on these boards is the GUI's letter, 'N' is the one it parses */
+    { "Judkin", "N", "NY" }, { "Micro", "N", "NY" },
+};
+
+static char dropLetter[1000];   /* piece type -> the label we print */
+static char dropAlias[128];     /* any label the GUI may send -> the label we print */
+
+static const char *guiLabels(const char *sname)
+{
+    int i;
+    for (i = 0; i < (int)(sizeof DROP_LABELS / sizeof DROP_LABELS[0]); i++)
+        if (!strcmp(DROP_LABELS[i].choice, Choice) && !strcmp(DROP_LABELS[i].sname, sname))
+            return DROP_LABELS[i].labels;
+    return NULL;
+}
 
 static void buildDropLetters(void)
 {
     int i; char used[128];
     memset(dropLetter, 0, sizeof dropLetter);
+    memset(dropAlias, 0, sizeof dropAlias);
     memset(used, 0, sizeof used);
+    /* pass 1: the tabled GUI letters, claimed before pass 2 can bump another piece onto one */
+    for (i = 1; i <= Capture; i++) {
+        int p = abs(CapRef[i]);
+        const char *labels;
+        if (p <= 0 || p >= 1000 || dropLetter[p]) continue;
+        if ((labels = guiLabels(Pieces[p].sname)) == NULL) continue;
+        dropLetter[p] = labels[0];
+        /* the accepted letters are reserved too, so pass 2 cannot bump a piece onto one and
+         * leave the GUI's spelling pointing at two pieces */
+        for (; *labels; labels++) { dropAlias[(int)*labels] = dropLetter[p]; used[(int)*labels] = 1; }
+    }
+    /* pass 2: the sname's initial, collisions resolved to the next free letter */
     for (i = 1; i <= Capture; i++) {
         int p = abs(CapRef[i]);
         char c;
@@ -176,7 +220,18 @@ static void buildDropLetters(void)
             for (c = 'A'; c <= 'Z'; c++) if (!used[(int)c]) break;
         used[(int)c] = 1;
         dropLetter[p] = c;
+        dropAlias[(int)c] = c;
     }
+}
+
+/* Rewrite a drop's label in place to the letter WE spell it with: uppercase, then through
+ * dropAlias so a letter the GUI writes but does not read back still finds its piece. */
+static void canonDrop(char *s)
+{
+    unsigned char c;
+    if (!s[0] || s[1] != '@') return;
+    c = (unsigned char)toupper((unsigned char)s[0]);
+    s[0] = (c < sizeof dropAlias && dropAlias[c]) ? dropAlias[c] : (char)c;
 }
 
 /* Format CompLegal[k] (+ExtraCapture[k]) into a CECP move string, in HaChu's notation.
@@ -280,7 +335,8 @@ static void normalize(const char *in, char *out)
     while (*in && j < 27) {
         char c = *in++;
         if (c == ' ' || c == '\t' || c == '\r' || c == '\n') continue;
-        if (c == 'x' || c == 'X' || c == '-') continue;   /* tolerate 7g-7f / e2xe4 */
+        /* tolerate 7g-7f / e2xe4 -- but not on a drop label ("X@d5" is Wa's Treacherous Fox) */
+        if ((c == 'x' || c == 'X' || c == '-') && *in != '@') continue;
         out[j++] = c;
     }
     out[j] = '\0';
@@ -305,9 +361,11 @@ static int matchMove(const char *s)
     /* exact pass first: QBoard echoes fmtMove's own format verbatim, and only the
      * exact pass is immune to the 'x'-stripping aliasing above */
     stripSpace(s, want);
+    canonDrop(want);
     for (k = 1; k <= cacheN; k++)
         if (!strcmp(want, cache[k])) return k;
     normalize(s, want);
+    canonDrop(want);
     for (k = 1; k <= cacheN; k++) {
         normalize(cache[k], have);
         if (!strcmp(want, have)) return k;
@@ -369,9 +427,10 @@ static void explainIllegal(const char *mvRaw)
     char reason[300];
 
     normalize(mvRaw, s);
+    canonDrop(s);
     sideBlack = !strcmp(Turn, "Black");
 
-    if (s[0] && s[1] == '@') { isDrop = 1; dl = (char)toupper((unsigned char)s[0]); i = 2; }
+    if (s[0] && s[1] == '@') { isDrop = 1; dl = s[0]; i = 2; }
 
     if (isDrop) {
         int p = 0, k, inHand = 0;

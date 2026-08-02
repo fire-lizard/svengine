@@ -52,7 +52,7 @@ Smoke test (deterministic):
 
 ```
 $ printf 'xboard\nprotover 2\nnew\ngo\nquit\n' | SHOGIVAR_DATA=../Data ./svengine
-feature myname="ShogiVar 1.55" variants="shogi,micro_shogi,5x5+5_shogi,6x6+6_shogi,whale_shogi,7x7+6_shogi,yarishogi,heian_shogi,sho,washogi,heian_dai_shogi,chu,dai,tenjiku,daidai,maka,tai" usermove=1 ping=1 setboard=0 sigint=0 sigterm=0 colors=0 draw=0 analyze=0 san=0 debug=1 done=1
+feature myname="ShogiVar 1.55" variants="shogi,micro_shogi,5x5+5_shogi,6x6+6_shogi,whale_shogi,7x7+6_shogi,yarishogi,heian_shogi,sho,crazywa,heian_dai_shogi,chu,dai,tenjiku,daidai,maka,tai" usermove=1 ping=1 setboard=0 sigint=0 sigterm=0 colors=0 draw=0 analyze=0 san=0 debug=1 done=1
 move c1c2
 ```
 
@@ -123,7 +123,7 @@ advertised in the `feature variants=` line. Names are the caller's requested tok
 | `yarishogi`       | Yari     | 7×9   | |
 | `heian_shogi`     | HShogi   | 9×8   | Heian Shogi |
 | `sho`             | Sho      | 9×9   | Sho Shogi |
-| `washogi`         | Wa       | 11×11 | |
+| `crazywa`         | Wa       | 11×11 | Wa Shogi, with drops |
 | `heian_dai_shogi` | Heian    | 13×13 | Heian Dai Shogi |
 | `chu`             | Chu      | 12×12 | lion / igui |
 | `dai`             | Dai      | 15×15 | lion / lion-dog |
@@ -136,7 +136,7 @@ Move-encoding completeness (the `enc` field in the variant table):
 
 - The 9 boards with ≤9 ranks and no special pieces (shogi, micro, mini, judkin, whale, tori,
   yari, heian_shogi, sho) encode losslessly as coordinate atoms: `e3e4`, `e3e4+` (promote),
-  `P@e5` (drop). Drop labels are unique per piece type (Yari drops three `Y*` pieces).
+  `P@e5` (drop). Drop labels are the GUI's own piece letters (see below).
 - The exotic variants (chu, dai, tenjiku, daidai, maka, tai) have **lion two-leg moves and
   igui (capture-in-place)**, which ShogiVar records with the intermediate square in a separate
   array (`ExtraCapture[]`). These use HaChu's multi-leg CECP notation (see below).
@@ -182,8 +182,27 @@ that same cache string, splitting it on commas so a multi-leg lion move goes out
 line per leg. Moves that differ in effect always format to different strings (a lion's path is
 part of its string); the only strings that can repeat are behaviorally identical moves — the
 same no-capture 2-step ShogiVar happens to generate more than once — so matching the first is
-always correct. Drop labels are made unique per piece type (Yari drops three `Y*` pieces; the
-initial-letter scheme would alias them).
+always correct.
+
+### Drop labels
+
+A drop is `<letter>@<square>`, and the letter has to be the one the **GUI** uses for that
+piece — QBoard sends a Wa Shogi Sparrow Pawn as `P@h6`. ShogiVar's piece data has no such
+letter, so labels come from `DROP_LABELS` (svengine.c), keyed by variant + `sname`, falling
+back to the `sname`'s initial with collisions bumped to the next free letter.
+
+The fallback alone is only right where those initials happen to *be* the GUI's letters —
+true for shogi/mini/judkins/whale/tori/heian, false for Wa Shogi, whose snames (`SP`, `SW`,
+`SO`, `SC`, `VW`, `VSt`, …) collide constantly: 11 of the 16 hand pieces came out wrong.
+The Sparrow Pawn was labelled `J`, so `P@h6` was refused as an unknown piece — and worse,
+`C`, `D`, `E`, `G`, `H`, `L`, `V` and `W` each named a *different* piece than the GUI means
+by them, so those drops silently played the wrong piece. Yari Shogi's three `Y*` pieces
+collided the same way. `test_drops.c` pins the letters for Wa, Yari, Judkins and shogi.
+
+A label may list more than one letter (`{ "Yari", "YR", "RY" }`): the first is what the
+engine emits, the rest are also accepted from the GUI. QBoard needs this because it is not
+self-consistent in both directions — it writes a Judkins Knight as `Y` but parses only `N`,
+and the reverse for the Yari Rook.
 
 Integration invariants the engine maintains (each was found to silently corrupt results if
 violated):
