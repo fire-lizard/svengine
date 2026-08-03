@@ -752,6 +752,29 @@ int main(void)
             continue;
         }
 
+        if (!strcmp(line, "dump")) {   /* engine debug extension (XBoard never sends it) */
+            /* Occupancy as a FEN-style string, top rank first, upper case for the side that moves
+             * first - which is Black here and White to a GUI that names the near side White. Only
+             * squares and colours, no piece letters, because every GUI spells the pieces its own
+             * way; that is still enough to diff two boards and find where they parted. */
+            int f, r, empty;
+            if (!gameActive) { printf("# no game\n"); fflush(stdout); continue; }
+            printf("# dump ");
+            for (r = 1; r <= BoardSizeY; r++) {
+                empty = 0;
+                for (f = 1; f <= BoardSizeX; f++) {
+                    int p = Squares[f][r];
+                    if (p == 0) { empty++; continue; }
+                    if (empty) { printf("%d", empty); empty = 0; }
+                    putchar(p > 0 ? 'X' : 'x');
+                }
+                if (empty) printf("%d", empty);
+                if (r < BoardSizeY) putchar('/');
+            }
+            printf("\n"); fflush(stdout);
+            continue;
+        }
+
         /* ignorable session/clock/option commands */
         if (startsWith(line, "level") || startsWith(line, "st") || startsWith(line, "sd") ||
             startsWith(line, "time")  || startsWith(line, "otim") || startsWith(line, "result") ||
