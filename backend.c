@@ -2693,7 +2693,14 @@ void FireDemon ()
 	    if(((Sgn(Squares[InitFile][InitRank]) != Sgn(Squares[L][K])) && Squares[L][K] != 0 && Legal[L][K] != 1) ) {
 		if((K != NewRank || L != NewFile) && Pieces[abs(Squares[L][K])].special != 'F' ) {
 		    Board.FillColor = 0xFFFFL;
-		    if(Legal[L][K] < 1 ) { SeeFile = L; SeeRank = K; LookMove(); }
+		    /* [engine] (L,K) holds a piece the demon would BURN by ending its move on
+			     * (NewFile,NewRank) -- it never moves onto it. In the GUI LookMove only rings the
+			     * doomed piece, but while the move GENERATOR is running LookMove routes to
+			     * AddLegalMove and fabricates a move to the victim's square. The engine then
+			     * PLAYED those: "move g14a7" for a demon whose diagonal stops on a8, which
+			     * MakeBestMove cannot apply, so the GUI's board and the engine's parted with
+			     * neither noticing. Skip exactly the case LookMove would record as a move. */
+			    if(Legal[L][K] < 1 && !(CompMove == 1 && Influence != 2 && Evaluate == 0) ) { SeeFile = L; SeeRank = K; LookMove(); }
 		}
 	    }
 	    if((Influence != 0) && (Squares[L][K] == 0) ) {
