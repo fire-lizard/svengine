@@ -502,6 +502,20 @@ static void explainIllegal(const char *mvRaw)
     printf("Illegal move (%s): %s\n", reason, mvRaw); fflush(stdout);
 }
 
+/* Tenjiku, Maka and Tai are won by capturing the King outright, and that one move does not
+ * change hands: CheckMate() (backend.c:839) sets Mate=1, and MakeBestMove() ends with
+ * "if(Mate != 1) NextTurn2();" (backend.c:1382), so the turn never flips. The move still
+ * stood - the King is off the board and GameOver is set - so the "did Turn flip?" verdict
+ * below would read the winning move as refused and report it back as illegal.
+ *
+ * Put Turn where NextTurn2() would have left it: on the side that just lost. That is the
+ * invariant every result announcement reads, and it makes the verdict true again. */
+static void settleGameEndingCapture(const char *before, int wasOver)
+{
+    if (GameOver && !wasOver && !strcmp(before, Turn))
+        strcpy(Turn, !strcmp(Turn, "Black") ? "White" : "Black");
+}
+
 /* Apply CompLegal[k] onto the board via the backend's own move path.
  * Returns 0 if the backend refused the move. CompLegal[] is only PSEUDO-legal: nothing
  * filters out moves that leave your own King en prise. The backend catches those the way
@@ -513,6 +527,7 @@ static void explainIllegal(const char *mvRaw)
 static int applyIndex(int k)
 {
     char was[8];
+    int wasOver = GameOver;
     strcpy(was, Turn);
     BestMove = k;
     LionVictim.Piece = ExtraCapture[k].Piece;   /* mandatory for lion en-route capture */
@@ -523,6 +538,7 @@ static int applyIndex(int k)
     LionVictim2.Rank  = ExtraCapture2[k].Rank;
     resetSearchFlags();
     MakeBestMove();                             /* plays it, flips turn via NextTurn2 */
+    settleGameEndingCapture(was, wasOver);
     return strcmp(was, Turn) != 0;
 }
 
@@ -638,8 +654,9 @@ static void engineMove(void)
     if (!gameActive) return;
     if (GameOver) {
         /* The game is already over on entry: the opponent's last move (or pass) checkmated us
-         * (or captured our King in Tenjiku/Maka/Tai), and NextTurn2 set GameOver and flipped
-         * Turn to the losing side -- us. We never reached the search, so the result was never
+         * (or captured our King in Tenjiku/Maka/Tai), and Turn was left on the losing side --
+         * us -- by NextTurn2 or, for a King capture, by settleGameEndingCapture. We never
+         * reached the search, so the result was never
          * announced. Announce it now, or the GUI waits forever for a move. (When the engine's
          * OWN move ends the game it is announced at the bottom of this function and gameActive
          * is cleared, so a GameOver seen here is always opponent-inflicted.) */
@@ -663,7 +680,12 @@ static void engineMove(void)
         gameActive = 0;
         return;
     }
-    CompMain();                 /* generate + search + play the best move + flip turn */
+    {   /* the engine can win by capturing the King too, and that move skips NextTurn2 */
+        char wasTurn[8]; int wasOver = GameOver;
+        strcpy(wasTurn, Turn);
+        CompMain();             /* generate + search + play the best move + flip turn */
+        settleGameEndingCapture(wasTurn, wasOver);
+    }
 
     if (BestMove >= 1) {
         /* Emit the string buildCache() formatted BEFORE the search. CompMain() re-runs
@@ -675,7 +697,8 @@ static void engineMove(void)
         else { fmtMove(BestMove, mv); printf("move %s\n", mv); fflush(stdout); }
     }
     if (GameOver) {
-        /* NextTurn2 flipped Turn to the side that is now checkmated */
+        /* Turn is on the side that just lost: flipped by NextTurn2, or by
+         * settleGameEndingCapture when the win was a King capture */
         printf(!strcmp(Turn, "Black") ? "0-1 {Black is mated}\n" : "1-0 {White is mated}\n");
         fflush(stdout);
         gameActive = 0;
