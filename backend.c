@@ -1221,6 +1221,31 @@ void CompLionJump ()
 // the search + MakeBestMove() (play CompLegal[BestMove]) so the standalone XBoard engine
 // can generate the move list, choose ANY entry, and play it down the identical code path
 // the computer player uses. CompMain() is preserved verbatim in behaviour for the GTK app.
+/* [engine] Move generation must start each piece from the same clean slate the move
+ * APPLICATION gives it. MakeBestMove zeroes Legal[] and AreaOK[] before re-deriving the played
+ * piece (below, and the GUI gets the same from ClearLegal between clicks), but GenCompMoves
+ * used to reset only LegalMoves - so every piece inherited the marks of the pieces generated
+ * before it, and of earlier plies. AreaMove expands an area mover outward from squares already
+ * marked in AreaOK (see AreaMove/AreaMove2), so the residue grew Fire Demon and Vice General
+ * reach from centres those pieces cannot reach, and Legal residue made the marking skip squares
+ * as already-seen. Two consequences, both measured over 490k generated Tenjiku moves:
+ *   - 1.1% of generated moves had destinations the clean re-derivation would not mark. Playing
+ *     one is a total no-op (FormDrop/PicDrop are gated on Legal[..] > 0) yet NextTurn2 still
+ *     flips the turn, so the engine announced a move it had not played and the GUI applied it.
+ *   - generating twice on one position disagreed 36% of the time, so the string the engine
+ *     reports (formatted before the search) could name a different move than the one played.
+ * Either way the GUI board and the engine board part company silently. */
+static void ClearMoveMarks ()
+{
+  INT A, B;
+  for(A = 1; A <= BoardSizeY; A++) {
+    for(B = 1; B <= BoardSizeX; B++) {
+	Legal[B][A] = 0;
+	AreaOK[B][A] = 0;
+    }
+  }
+}
+
 void GenCompMoves ()
 {
   INT BB=0, YZ=0, VX=0, TU=0, AB=0, CD=0, OldInfluence=0;
@@ -1240,6 +1265,7 @@ void GenCompMoves ()
 	    if(Squares[VX][YZ] < 0 ) {
 		InitFile = VX; InitRank = YZ;
 		I = Grafix[VX][YZ];
+		ClearMoveMarks();
 		Validate();
 		Taken = 0;
 	    }
@@ -1247,6 +1273,7 @@ void GenCompMoves ()
 	    if(Squares[VX][YZ] > 0 ) {
 		InitFile = VX; InitRank = YZ;
 		I = Grafix[VX][YZ];
+		ClearMoveMarks();
 		Validate();
 		Taken = 0;
 	    }

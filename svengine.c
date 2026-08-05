@@ -354,8 +354,11 @@ static void stripSpace(const char *in, char *out)
     out[j] = '\0';
 }
 
-/* return the CompLegal index matching s, or 0 if none */
-static int matchMove(const char *s)
+static int parseSquare(const char *s, int *i, int *file, int *rank);
+static int onBoard(int file, int rank);
+
+/* return the CompLegal index whose formatted string is s, or 0 if none */
+static int matchFormatted(const char *s)
 {
     char want[28], have[28]; int k;
     /* exact pass first: QBoard echoes fmtMove's own format verbatim, and only the
@@ -371,6 +374,39 @@ static int matchMove(const char *s)
         if (!strcmp(want, have)) return k;
     }
     return 0;
+}
+
+/* return the CompLegal index matching s, or 0 if none */
+static int matchMove(const char *s)
+{
+    char t[28], one[28], b1[8], b2[8];
+    int k = matchFormatted(s);
+    int i = 0, f1, r1, f2, r2, f3, r3, f4, r4;
+
+    if (k) return k;
+
+    /* An igui -- capture in place -- arrives from a GUI in the two-leg form it builds for any lion
+     * move, "<from><victim>,<victim><from>", because that is the form we send it in (rewriteIgui).
+     * Our own cache still holds the one-leg "<from><victim>" that ShogiVar files it as, so the
+     * strings do not meet and a legal move would be refused. Reduce the round trip to that one leg.
+     * Only when the middle square holds an ENEMY piece: with an empty middle the same shape is a
+     * jitto, a lion stepping out and back, which is the pass and has its own path (isPass). */
+    stripSpace(s, t);
+    if (!strchr(t, ',')) return 0;
+    if (!parseSquare(t, &i, &f1, &r1) || !parseSquare(t, &i, &f2, &r2)) return 0;
+    if (t[i] == ',') i++;
+    if (!parseSquare(t, &i, &f3, &r3) || !parseSquare(t, &i, &f4, &r4)) return 0;
+    if (t[i] != '\0') return 0;                       /* a third leg or a promotion: not an igui */
+    if (f2 != f3 || r2 != r3) return 0;               /* the legs must join at the victim */
+    if (f1 != f4 || r1 != r4) return 0;               /* and come home: that is what makes it igui */
+    if (!onBoard(f1, r1) || !onBoard(f2, r2)) return 0;
+    if (Squares[f1][r1] == 0 || Squares[f2][r2] == 0) return 0;
+    if ((Squares[f1][r1] > 0) == (Squares[f2][r2] > 0)) return 0;   /* own piece: not a capture */
+
+    b1[fmtSquare(f1, r1, b1)] = '\0';                 /* fmtSquare returns a length only */
+    b2[fmtSquare(f2, r2, b2)] = '\0';
+    sprintf(one, "%s%s", b1, b2);
+    return matchFormatted(one);
 }
 
 /* ---- illegal-move diagnostics ---- */
@@ -648,9 +684,38 @@ static void startGame(const VariantInfo *v)
 
 /* ---- engine move ---- */
 
+/* An igui -- capture in place -- is filed as an ordinary from-to whose End is the VICTIM's square,
+ * with no intermediate, so fmtMove (which keys the two-leg form on ExtraCapture[k].File) writes it
+ * as a plain move. The GUI then walks the piece onto the victim's square while the engine leaves it
+ * at home, and the two boards never match again -- silently, since neither side sees an error.
+ * ShogiVar carries the distinction in Legal[][] (code 2 -> DoubleMove, backend.c:2889) and clears
+ * the Ligui flag inside NextTurn2 (backend.c:3931) before we get control back, so the only witness
+ * left by the time we report is the board itself: the mover is still on its from-square and the
+ * victim is gone. Re-write those in the two-leg form the GUI already applies correctly for lion
+ * moves -- "<from><victim>,<victim><from>" clears the victim and returns the piece home. */
+static void rewriteIgui(char *mv, const INT before[SZX][SZY])
+{
+    char s[28], b1[8], b2[8];
+    int i = 0, ff, fr, tf, tr;
+    if (strchr(mv, ',')) return;                  /* already multi-leg */
+    normalize(mv, s);
+    if (!parseSquare(s, &i, &ff, &fr)) return;
+    if (!parseSquare(s, &i, &tf, &tr)) return;
+    if (s[i] != '\0') return;                     /* a promotion suffix: not an igui */
+    if (!onBoard(ff, fr) || !onBoard(tf, tr)) return;
+    if (ff == tf && fr == tr) return;
+    if (Squares[ff][fr] == 0) return;             /* the mover left: an ordinary move */
+    if (Squares[ff][fr] != before[ff][fr]) return;
+    if (before[tf][tr] == 0 || Squares[tf][tr] != 0) return;  /* nothing was taken in place */
+    b1[fmtSquare(ff, fr, b1)] = '\0';                         /* fmtSquare returns a length only */
+    b2[fmtSquare(tf, tr, b2)] = '\0';
+    sprintf(mv, "%s%s,%s%s", b1, b2, b2, b1);
+}
+
 static void engineMove(void)
 {
     char mv[28];
+    static INT beforeMove[SZX][SZY];
     if (!gameActive) return;
     if (GameOver) {
         /* The game is already over on entry: the opponent's last move (or pass) checkmated us
@@ -683,6 +748,7 @@ static void engineMove(void)
     {   /* the engine can win by capturing the King too, and that move skips NextTurn2 */
         char wasTurn[8]; int wasOver = GameOver;
         strcpy(wasTurn, Turn);
+        memcpy(beforeMove, Squares, sizeof beforeMove);   /* witness for rewriteIgui */
         CompMain();             /* generate + search + play the best move + flip turn */
         settleGameEndingCapture(wasTurn, wasOver);
     }
@@ -693,8 +759,17 @@ static void engineMove(void)
          * CompLegal[BestMove] are the same move), but its ConsiderMove() zeroes ExtraCapture[]
          * as it walks (backend.c:1813). Re-formatting now would therefore drop a lion move's
          * intermediate leg; the cached string still has it. */
-        if (BestMove <= cacheN) emitMove(cache[BestMove]);
-        else { fmtMove(BestMove, mv); printf("move %s\n", mv); fflush(stdout); }
+        if (BestMove <= cacheN) strcpy(mv, cache[BestMove]); else fmtMove(BestMove, mv);
+        rewriteIgui(mv, beforeMove);
+        /* applyIndex checks that a user move really stood before reporting success; this path never
+         * did - it announced cache[BestMove] on the strength of BestMove >= 1 alone. If the chosen
+         * move ever fails to take, the GUI applies a move the engine did not and the two boards
+         * part company silently, which is exactly what stale AreaOK marks used to cause. The board
+         * is the witness: nothing changed means nothing was played. NextTurn2 handed the turn over
+         * regardless, so what actually happened is a pass - which is also precisely what a lion's
+         * jitto is. Say that, rather than name a move that was never made. */
+        if (!GameOver && memcmp(beforeMove, Squares, sizeof beforeMove) == 0) strcpy(mv, "@@@@");
+        emitMove(mv);
     }
     if (GameOver) {
         /* Turn is on the side that just lost: flipped by NextTurn2, or by
