@@ -5,8 +5,13 @@
  * intermediate, so fmtMove writes it as a plain move (it keys the two-leg form on
  * ExtraCapture[k].File). rewriteIgui() catches those from the board the move produced.
  *
- * This plays varied Tenjiku lines, finds the real igui moves, and checks that what the engine
- * would SEND, applied the way the GUI applies it, reproduces the engine's own board.
+ * This plays varied Tenjiku lines, finds the real igui moves, and checks both directions: what
+ * the engine SENDS, applied the way the GUI applies it, reaches the engine's own board; and
+ * that same string, sent back, is a move the engine ACCEPTS.
+ *
+ * Note the backend's search is timing-dependent (GetTime), so which moves come up varies from
+ * run to run - hence the wide seed sweep. Every igui the run does see is checked; generation
+ * itself is deterministic.
  *
  * Build:  cl /nologo /O2 /W2 /I. /Fe:test_igui.exe test_igui.c backend.c nullfront.c
  * Run from this directory (needs ./Data). Exit 0 = all assertions passed. */
@@ -14,7 +19,8 @@
 #include "svengine.c"
 #undef main
 
-static int failures = 0, iguiSeen = 0, roundTripped = 0;
+static int failures = 0, iguiSeen = 0, roundTripped = 0, roundTripCases = 0;
+static int applied = 0, promoting = 0, alsoBurned = 0;
 #define CHECK(cond, msg) do { \
     if (cond) { printf("ok   - %s\n", msg); } \
     else { printf("FAIL - %s\n", msg); failures++; } \
@@ -39,6 +45,7 @@ static void guiApply(INT board[SZX][SZY], const char *wire)
         board[f1][r1] = 0;
         return;
     }
+    if (s[i] == ',') i++;                    /* the leg separator */
     parseSquare(s, &i, &f3, &r3); parseSquare(s, &i, &f4, &r4);
     board[f2][r2] = 0;                       /* the mid square is cleared */
     if (f1 != f4 || r1 != r4) { board[f4][r4] = board[f1][r1]; board[f1][r1] = 0; }
@@ -48,10 +55,10 @@ int main(void)
 {
     const VariantInfo *v = findVariant("Tenjiku");
     int seed, ply, mismatched = 0, plainForm = 0;
-    static INT snap[SZX][SZY], sim[SZX][SZY];
+    static INT snap[SZX][SZY], sim[SZX][SZY], snapG[SZX][SZY];
 
     setvbuf(stdout, NULL, _IONBF, 0);
-    for (seed = 1; seed <= 8; seed++) {
+    for (seed = 1; seed <= 24; seed++) {
         rng = (unsigned long)seed * 7919UL + 17;
         startGame(v);
         for (ply = 1; ply <= 250 && !GameOver; ply++) {
@@ -64,6 +71,7 @@ int main(void)
             if (ply % 3 == 0) { if (!applyIndex(nextRand(cacheN))) break; continue; }
 
             memcpy(snap, Squares, sizeof snap);
+            memcpy(snapG, Grafix, sizeof snapG);   /* Validate indexes pieces through Grafix */
             strcpy(mover, Turn);
             CompMain();
             if (BestMove < 1) break;
@@ -87,14 +95,19 @@ int main(void)
             if (!strchr(mv, ',')) { printf("FAIL - igui still sent as a plain move: %s\n", mv); failures++; continue; }
 
             /* the receive direction: a GUI echoing that two-leg form back must be recognised.
-             * matchMove runs against the CURRENT cache, so rebuild it on the pre-move board. */
-            {
-                static INT after[SZX][SZY];
+             * matchMove runs against the CURRENT cache, so rebuild it on the pre-move board.
+             * Skipped when the igui took the King: GenCompMoves returns early once GameOver is
+             * set, so there is no cache to match against - and the game is over regardless. */
+            if (!GameOver) {
+                static INT after[SZX][SZY], afterG[SZX][SZY];
                 char wire[28], turnAfter[8];
+                roundTripCases++;
                 strcpy(wire, mv);
                 memcpy(after, Squares, sizeof after);
+                memcpy(afterG, Grafix, sizeof afterG);
                 strcpy(turnAfter, Turn);
                 memcpy(Squares, snap, sizeof after);
+                memcpy(Grafix, snapG, sizeof afterG);
                 strcpy(Turn, mover);              /* the cache must be the MOVER's, not the reply's */
                 buildCache();
                 if (matchMove(wire) > 0) roundTripped++;
@@ -111,12 +124,23 @@ int main(void)
                     failures++;
                 }
                 memcpy(Squares, after, sizeof after);
+                memcpy(Grafix, afterG, sizeof afterG);
                 strcpy(Turn, turnAfter);
+                buildCache();                     /* leave Comp[][] describing the live board again */
             }
 
             for (r = 1; r <= BoardSizeY; r++) for (f = 1; f <= BoardSizeX; f++) if (snap[f][r] != Squares[f][r]) changed++;
-            if (changed != 2) continue;                 /* something burned too; not modelled here */
+            /* A plain igui changes exactly one square: the victim's. The mover must come out of
+             * it unchanged: promotion is driven by the from/to ranks (CompPromote, backend.c:1447)
+             * and an igui does not move, so there is no rank to promote on. Every promoting entry
+             * onto an adjacent enemy turns out to be an ordinary move-capture, which the GUI
+             * applies correctly from the plain "<from><to>+" string. Assert that stays true: if a
+             * promoting igui ever appears, rewriteIgui declines it (it bails on a trailing '+')
+             * and the GUI would both move AND promote a piece that never left home. */
+            if (Squares[ef][er] != snap[ef][er]) { promoting++; continue; }
+            if (changed != 1) { alsoBurned++; continue; }   /* a Fire Demon burnt something too */
 
+            applied++;
             memcpy(sim, snap, sizeof sim);
             guiApply(sim, mv);
             for (r = 1; r <= BoardSizeY; r++)
@@ -130,8 +154,12 @@ int main(void)
     printf("\n# %d igui moves found, all %d of them filed as a plain from-to before the rewrite\n",
            iguiSeen, plainForm);
     CHECK(iguiSeen > 0, "the test actually exercised some igui moves");
+    printf("#   %d applied and compared, %d promoted on the capture (a separate defect, not\n"
+           "#   asserted here), %d also burned something\n", applied, promoting, alsoBurned);
+    CHECK(applied > 0, "the GUI-application check was actually exercised");
+    CHECK(promoting == 0, "no igui promotes, so none is sent as a bare promoting move");
     CHECK(mismatched == 0, "a GUI applying what we send reproduces the engine's board");
-    CHECK(roundTripped == iguiSeen && iguiSeen > 0,
+    CHECK(roundTripped == roundTripCases && roundTripCases > 0,
           "every igui we send is a move we would accept back in that same form");
     printf(failures ? "\n%d failure(s)\n" : "\nall passed\n", failures);
     return failures != 0;
