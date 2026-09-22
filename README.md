@@ -52,7 +52,7 @@ Smoke test (deterministic):
 
 ```
 $ printf 'xboard\nprotover 2\nnew\ngo\nquit\n' | SHOGIVAR_DATA=../Data ./svengine
-feature myname="ShogiVar 1.55" variants="shogi,micro_shogi,5x5+5_shogi,6x6+6_shogi,whale_shogi,7x7+6_shogi,yarishogi,heian_shogi,sho,crazywa,heian_dai_shogi,chu,dai,tenjiku,daidai,maka,tai" usermove=1 ping=1 setboard=0 sigint=0 sigterm=0 colors=0 draw=0 analyze=0 san=0 debug=1 done=1
+feature myname="ShogiVar 1.55" variants="shogi,micro_shogi,5x5+5_shogi,6x6+6_shogi,whale_shogi,7x7+6_shogi,yarishogi,heian_shogi,sho,crazywa,heian_dai_shogi,chu,dai,tenjiku,daidai,maka,tai" usermove=1 ping=1 setboard=1 sigint=0 sigterm=0 colors=0 draw=0 analyze=0 san=0 debug=1 done=1
 move c1c2
 ```
 
@@ -214,6 +214,96 @@ violated):
   igui degenerates into a pass.
 - `NullFrontInit()` runs before `SetPieces()`, so the `Board.*` function pointers are
   non-NULL when `SetPieces`/`NextTurn2` dereference them.
+
+### Positions (`setboard`)
+
+`feature setboard=1`, so a GUI can hand the engine any position — that is how an analysis
+window walks a finished game, and how a loaded FEN or an edited board reaches the engine:
+
+```
+setboard lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL[Pp] w - 17
+```
+
+The placement is written rank 1 (the **top** of the board) first, runs of empty squares as
+decimal digits, `/` between ranks, lower case for the far side. `[...]` after it holds the
+pieces in hand, upper case for the near side, one letter each — for the variants that have
+drops; the others send no brackets. Then the side to move (`w` is the upper-case side, which
+is the backend's Black — the side that moves first), and whatever else the GUI writes after
+it is ignored. A position arrives without its history, so the move list, the clocks and the
+lion-trade flags start again from it.
+
+A FEN the engine cannot read leaves the game exactly as it was and is answered with
+`Error (<what was wrong>)`: a rank of the wrong length, no side to move, or a letter that
+names no piece of this variant. Nothing is guessed — a refused position is recoverable, a
+board that silently differs from the GUI's is not.
+
+Two debug extensions help when a position looks wrong: `fen` prints the current position in
+this same form, and `pieces` lists the variant's pieces with the letter each one is written
+with. No GUI sends either.
+
+#### Where the letters come from
+
+A FEN spells its pieces with the **GUI's** letters, and there is no handshake for them:
+XBoard would learn ours from a `pieceToCharTable`, QBoard simply writes its own (a Chu Shogi
+Blind Tiger is `T`, a Kylin `O`, a promoted Kylin `+O`, a Dai Shogi Violent Ox `V'`). So the
+engine carries them: `PIECE_CODES` in svengine.c, one row per piece of each variant, keyed by
+variant + `sname` like `DROP_LABELS` beside it.
+
+That table is **generated** — `python tools/gen_codes.py <path to QBoard> > piece_codes.h` —
+by reading QBoard's own writing side (`Board::GetStringCode` and the per-board overrides) and
+matching it to ShogiVar's pieces by name, through an alias list for the pieces the two
+traditions name differently (our Free King is its Queen, our Blind Tiger its Tiger, Wa
+Shogi's Violent Wolf its Gold). Promoted pieces are not in the table: the GUI writes them
+`+<base letter>`, which `Pieces[].Promotes` gives for free.
+
+Matching by name rather than by opening square is deliberate. The two programs do not always
+set a variant up the same way — QBoard's Maka Dai Dai has a Chinese Cock and a Coiled Serpent
+where ShogiVar has an Old Monkey and a Reclining Dragon — so pairing the two openings square
+by square would quietly mis-spell those boards. The generator does that pairing anyway, as a
+check, and prints every disagreement instead of resolving it. Three of the four it reports
+are QBoard's start-position *constants* disagreeing with QBoard's own live spelling; those
+constants are reference data that nothing in QBoard parses.
+
+Where a board files the same piece twice — Tenjiku does, once as itself and once as what
+another piece promotes into, and the two carry different powers — the letter means the one
+that stands on the opening board; its twin is reached through `+<base>`. Reading it as the
+wrong twin changes the legal moves, which is what `test_setboard.c` pins.
+
+`test_setboard.c` covers all seventeen variants: each start position is written out, handed
+back through `setboard`, and the board, the hand and the legal moves must come back
+identical; plus the side to move, a hand that can still be dropped from, a promoted piece,
+and four FENs that must be refused with the board left alone.
+
+### Thinking lines (`post`)
+
+After `post`, every move the engine plays is preceded by a CECP thinking line —
+
+```
+1 2400 0 16 e4e5
+move e4e5
+```
+
+— `<depth> <score> <time in centiseconds> <nodes> <move>`. `nopost` turns it off again, and it
+is off until asked for. This is where a GUI's analysis window reads its score; without it the
+window gets a move and no evaluation.
+
+The score is **not** ShogiVar's own running tally. That tally (`FinalTally`/`BestScore` in
+`LookAhead`) is in units of its own, mixes king safety in with material, is only filled in when
+`Level > 1`, and reads the wrong way round — the search keeps the *lowest* one. Reporting it
+would put a number in the GUI that nobody can check, and an inverted score marks every good
+move as a blunder.
+
+What is reported instead is the **material standing on the board once the engine's move is
+played**, from the point of view of the side that was to move, using ShogiVar's own piece
+values with a Pawn worth 100. Pieces in hand count at face value — so in shogi taking a Rook is
+worth two Rooks (they lose one, you gain one), which is the right accounting for a game where
+captures change sides. Kings are left out: ShogiVar values one at a thousand Pawns, and
+counting that would put an ordinary position inside ±100000, the range the protocol reserves
+for mate. A move that ends the game reports that mate score.
+
+`depth` is the search level in force, and `nodes` is the number of moves the engine had to
+choose between — what it can honestly count. `test_post.c` pins the sign, the scale, the hand,
+the kings and the mate score.
 
 ## Notes / next steps
 

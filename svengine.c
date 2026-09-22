@@ -24,6 +24,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <ctype.h>
+#include <time.h>
 
 #include "common.h"
 #include "backend.h"
@@ -49,6 +50,7 @@ extern INT WhiteKing, BlackKing;
 extern INT CapRef[2 * 30];
 extern INT InHand[2 * 30];
 extern INT NoPro, Taken, Dropped, TeachVer, TurnCount;
+extern INT MoveCount, EndTurn, Mate, Checked, WhiteLion, BlackLion;
 extern STRING CMoveSTR;
 
 /* backend.c history arrays Score/ShortScore/Captures are all [4001], indexed by TurnCount,
@@ -651,6 +653,9 @@ static int isPass(const char *s)
 
 /* ---- variant / game setup ---- */
 
+static void learnCodes(void);   /* defined with the setboard code below */
+static void sendThinking(const char *mover, const char *pv, clock_t started);
+
 static void engineDefaults(void)
 {
     strcpy(Computer, "None");   /* never let the backend auto-reply */
@@ -666,8 +671,14 @@ static const char *dataDir(void)
 
 static void startGame(const VariantInfo *v)
 {
+    int f, r;
     curVariant = v;
     NullFrontInit();
+    /* SetPieces only fills the new variant's own squares, so a switch from a bigger board used to
+     * leave its outer files and ranks lying in Squares[][]. Nothing generates moves out there,
+     * but a position written out and read back then compared unequal to itself. Start clean. */
+    memset(Squares, 0, sizeof Squares);
+    for (f = 0; f < SZX; f++) for (r = 0; r < SZY; r++) Grafix[f][r] = -1;
     strcpy(Direct, (char *)dataDir());
     strcpy(Choice, (char *)v->choice);
     strcpy(Grade, "Weak");
@@ -678,6 +689,7 @@ static void startGame(const VariantInfo *v)
     SetPieces();                /* loads Data/<Choice>.dat, sets up the board */
     engineDefaults();
     buildDropLetters();         /* unique drop labels for this variant's hand pieces */
+    learnCodes();               /* and the GUI's letters for the pieces on the board */
     gameActive = 1;
     buildCache();               /* ready to accept the first move (Black to move) */
 }
@@ -715,6 +727,8 @@ static void rewriteIgui(char *mv, const INT before[SZX][SZY])
 static void engineMove(void)
 {
     char mv[28];
+    char searched[8] = "";      /* the side whose move this is, for the thinking line's score */
+    clock_t started = clock();
     static INT beforeMove[SZX][SZY];
     if (!gameActive) return;
     if (GameOver) {
@@ -748,6 +762,8 @@ static void engineMove(void)
     {   /* the engine can win by capturing the King too, and that move skips NextTurn2 */
         char wasTurn[8]; int wasOver = GameOver;
         strcpy(wasTurn, Turn);
+        strcpy(searched, Turn);
+        started = clock();
         memcpy(beforeMove, Squares, sizeof beforeMove);   /* witness for rewriteIgui */
         CompMain();             /* generate + search + play the best move + flip turn */
         settleGameEndingCapture(wasTurn, wasOver);
@@ -769,6 +785,7 @@ static void engineMove(void)
          * regardless, so what actually happened is a pass - which is also precisely what a lion's
          * jitto is. Say that, rather than name a move that was never made. */
         if (!GameOver && memcmp(beforeMove, Squares, sizeof beforeMove) == 0) strcpy(mv, "@@@@");
+        sendThinking(searched, mv, started);    /* the score first: a GUI reads it, then the move */
         emitMove(mv);
     }
     if (GameOver) {
@@ -778,6 +795,773 @@ static void engineMove(void)
         fflush(stdout);
         gameActive = 0;
     }
+}
+
+/* ---- positions: setboard, in the GUI's own FEN spelling --------------------------------
+ *
+ * CECP hands a position over as a FEN, and a FEN spells its pieces with LETTERS -- the GUI's
+ * letters, not ours. QBoard writes a Chu Shogi Blind Tiger "T", a Kylin "O", a promoted Kylin
+ * "+O", and hangs marks off a letter where a board holds more pieces than the alphabet ("c!",
+ * "s'", "v'"). Nothing in the protocol negotiates them: XBoard would learn ours from a
+ * pieceToCharTable, QBoard simply writes its own. So the engine has to know the GUI's spelling
+ * of every piece of every variant.
+ *
+ * PIECE_CODES is that, generated from QBoard's own writing side (Board::GetStringCode and the
+ * per-board overrides) by tools/gen_codes.py, which pairs each piece by NAME -- the two programs
+ * name the same pieces differently here and there ("Blind Tiger" is its "Tiger", our "Free King"
+ * its "Queen"), and the generator carries that list. Matching by name rather than by opening
+ * square is deliberate: the two do not always set a variant up the same way (QBoard's Maka Dai
+ * Dai has a Chinese Cock and a Coiled Serpent where ShogiVar has an Old Monkey and a Reclining
+ * Dragon), so a square pairing would quietly mis-spell those boards. The generator does both and
+ * prints every disagreement.
+ *
+ * Promoted pieces are not in the table: QBoard writes them "+<base code>", so Pieces[].Promotes
+ * gives them for free. A code the table does not have is an error, never a guess -- a refused
+ * setboard is recoverable, a board that silently differs from the GUI's is not.
+ */
+
+#define CODE_MAX 6
+
+typedef struct { const char *choice, *sname, *code; } PieceCode;
+
+/* GENERATED by tools/gen_codes.py from QBoard's Board::GetStringCode -- do not hand-edit.
+ * One row per piece of each variant: the ShogiVar sname, and the letter QBoard writes it with. */
+static const PieceCode PIECE_CODES[] = {
+    { "Shogi", "K", "K" },                 /* King */
+    { "Shogi", "P", "P" },                 /* Pawn */
+    { "Shogi", "L", "L" },                 /* Lance */
+    { "Shogi", "N", "N" },                 /* Knight */
+    { "Shogi", "S", "S" },                 /* Silver */
+    { "Shogi", "G", "G" },                 /* Gold */
+    { "Shogi", "B", "B" },                 /* Bishop */
+    { "Shogi", "R", "R" },                 /* Rook */
+    { "Micro", "K", "K" },                 /* King */
+    { "Micro", "P", "P" },                 /* Pawn */
+    { "Micro", "L", "L" },                 /* Lance */
+    { "Micro", "N", "N" },                 /* Knight */
+    { "Micro", "S", "S" },                 /* Silver */
+    { "Micro", "G", "G" },                 /* Gold */
+    { "Micro", "B", "B" },                 /* Bishop */
+    { "Micro", "R", "R" },                 /* Rook */
+    { "Mini", "K", "K" },                  /* King */
+    { "Mini", "P", "P" },                  /* Pawn */
+    { "Mini", "S", "S" },                  /* Silver */
+    { "Mini", "G", "G" },                  /* Gold */
+    { "Mini", "B", "B" },                  /* Bishop */
+    { "Mini", "R", "R" },                  /* Rook */
+    { "Judkin", "K", "K" },                /* King */
+    { "Judkin", "P", "P" },                /* Pawn */
+    { "Judkin", "S", "S" },                /* Silver */
+    { "Judkin", "G", "G" },                /* Gold */
+    { "Judkin", "B", "B" },                /* Bishop */
+    { "Judkin", "R", "R" },                /* Rook */
+    { "Judkin", "N", "N" },                /* Knight */
+    { "Whale", "W", "W" },                 /* White Whale */
+    { "Whale", "P", "P" },                 /* Porpoise */
+    { "Whale", "G", "G" },                 /* Grey Whale */
+    { "Whale", "N", "N" },                 /* Narwhal */
+    { "Whale", "B", "B" },                 /* Blue Whale */
+    { "Whale", "H", "H" },                 /* Humpback Whale */
+    { "Whale", "D", "D" },                 /* Dolphin */
+    { "Whale", "K", "K" },                 /* Killer Whale */
+    { "Tori", "Ph", "K" },                 /* Phoenix */
+    { "Tori", "Cr", "C" },                 /* Crane */
+    { "Tori", "Pt", "P" },                 /* Pheasant */
+    { "Tori", "LQ", "L" },                 /* Left Quail */
+    { "Tori", "RQ", "R" },                 /* Right Quail */
+    { "Tori", "Fa", "F" },                 /* Falcon */
+    { "Tori", "Sw", "S" },                 /* Swallow */
+    { "Yari", "K", "K" },                  /* King */
+    { "Yari", "P", "P" },                  /* Pawn */
+    { "Yari", "YN", "N" },                 /* Yari Knight */
+    { "Yari", "YB", "B" },                 /* Yari Bishop */
+    { "Yari", "YR", "Y" },                 /* Yari Rook */
+    { "HShogi", "K", "K" },                /* King */
+    { "HShogi", "P", "P" },                /* Pawn */
+    { "HShogi", "L", "L" },                /* Lance */
+    { "HShogi", "N", "N" },                /* Knight */
+    { "HShogi", "S", "S" },                /* Silver General */
+    { "HShogi", "G", "G" },                /* Gold General */
+    { "HShogi", "B", "B" },                /* Bishop */
+    { "HShogi", "R", "R" },                /* Rook */
+    { "HShogi", "DE", "E" },               /* Drunk Elephant */
+    { "HShogi", "CP", "P`" },              /* Crown Prince */
+    { "Sho", "K", "K" },                   /* King */
+    { "Sho", "P", "P" },                   /* Pawn */
+    { "Sho", "L", "L" },                   /* Lance */
+    { "Sho", "N", "N" },                   /* Knight */
+    { "Sho", "S", "S" },                   /* Silver General */
+    { "Sho", "G", "G" },                   /* Gold General */
+    { "Sho", "B", "B" },                   /* Bishop */
+    { "Sho", "R", "R" },                   /* Rook */
+    { "Sho", "DE", "E" },                  /* Drunk Elephant */
+    { "Sho", "CP", "P`" },                 /* Crown Prince */
+    { "Wa", "CK", "K" },                   /* Crane-King */
+    { "Wa", "CE", "E" },                   /* Cloud-Eagle */
+    { "Wa", "FFa", "F" },                  /* Flying Falcon */
+    { "Wa", "BDg", "D" },                  /* Blind Dog */
+    { "Wa", "CM", "M" },                   /* Climbing Monkey */
+    { "Wa", "FC", "C" },                   /* Flying Cock */
+    { "Wa", "FGs", "G" },                  /* Flying Goose */
+    { "Wa", "LH", "H" },                   /* Liberated Horse */
+    { "Wa", "OC", "O" },                   /* Ox Cart */
+    { "Wa", "RR", "R" },                   /* Running Rabbit */
+    { "Wa", "SP", "P" },                   /* Sparrow Pawn */
+    { "Wa", "SC", "U" },                   /* Strutting Crow */
+    { "Wa", "SW", "S" },                   /* Swallow's Wings */
+    { "Wa", "SO", "L" },                   /* Swooping Owl */
+    { "Wa", "TFo", "X" },                  /* Treacherous Fox */
+    { "Wa", "VSt", "V" },                  /* Violent Stag */
+    { "Wa", "VW", "W" },                   /* Violent Wolf */
+    { "Heian", "K", "K" },                 /* King */
+    { "Heian", "P", "P" },                 /* Pawn */
+    { "Heian", "L", "L" },                 /* Lance */
+    { "Heian", "N", "N" },                 /* Knight */
+    { "Heian", "S", "S" },                 /* Silver General */
+    { "Heian", "G", "G" },                 /* Gold General */
+    { "Heian", "C", "W" },                 /* Copper General */
+    { "Heian", "FT", "F" },                /* Fierce Tiger */
+    { "Heian", "FD", "B" },                /* Flying Dragon */
+    { "Heian", "GB", "I" },                /* Go-Between */
+    { "Heian", "FC", "A" },                /* Free Chariot */
+    { "Heian", "SM", "M" },                /* Side Mover */
+    { "Heian", "I", "C" },                 /* Iron General */
+    { "Chu", "K", "K" },                   /* King */
+    { "Chu", "P", "P" },                   /* Pawn */
+    { "Chu", "L", "L" },                   /* Lance */
+    { "Chu", "S", "S" },                   /* Silver General */
+    { "Chu", "G", "G" },                   /* Gold General */
+    { "Chu", "C", "C" },                   /* Copper General */
+    { "Chu", "B", "B" },                   /* Bishop */
+    { "Chu", "R", "R" },                   /* Rook */
+    { "Chu", "BT", "T" },                  /* Blind Tiger */
+    { "Chu", "DH", "H" },                  /* Dragon Horse */
+    { "Chu", "DK", "D" },                  /* Dragon King */
+    { "Chu", "DE", "E" },                  /* Drunk Elephant */
+    { "Chu", "FL", "F" },                  /* Ferocious Leopard */
+    { "Chu", "FK", "Q" },                  /* Free King */
+    { "Chu", "GB", "I" },                  /* Go-Between */
+    { "Chu", "Ky", "O" },                  /* Kylin */
+    { "Chu", "Ph", "X" },                  /* Phoenix */
+    { "Chu", "Ln", "N" },                  /* Lion */
+    { "Chu", "RC", "A" },                  /* Reverse Chariot */
+    { "Chu", "SM", "M" },                  /* Side Mover */
+    { "Chu", "VM", "V" },                  /* Vertical Mover */
+    { "Dai", "K", "K" },                   /* King */
+    { "Dai", "P", "P" },                   /* Pawn */
+    { "Dai", "L", "L" },                   /* Lance */
+    { "Dai", "S", "S" },                   /* Silver General */
+    { "Dai", "G", "G" },                   /* Gold General */
+    { "Dai", "C", "C" },                   /* Copper General */
+    { "Dai", "B", "B" },                   /* Bishop */
+    { "Dai", "R", "R" },                   /* Rook */
+    { "Dai", "BT", "T" },                  /* Blind Tiger */
+    { "Dai", "DH", "H" },                  /* Dragon Horse */
+    { "Dai", "DK", "D" },                  /* Dragon King */
+    { "Dai", "DE", "E" },                  /* Drunk Elephant */
+    { "Dai", "FL", "F" },                  /* Ferocious Leopard */
+    { "Dai", "FK", "Q" },                  /* Free King */
+    { "Dai", "GB", "I" },                  /* Go-Between */
+    { "Dai", "Ky", "O" },                  /* Kylin */
+    { "Dai", "Ph", "X" },                  /* Phoenix */
+    { "Dai", "Ln", "N" },                  /* Lion */
+    { "Dai", "RC", "A" },                  /* Reverse Chariot */
+    { "Dai", "SM", "M" },                  /* Side Mover */
+    { "Dai", "VM", "V" },                  /* Vertical Mover */
+    { "Dai", "AB", "A'" },                 /* Angry Boar */
+    { "Dai", "CSw", "Z" },                 /* Cat Sword */
+    { "Dai", "EW", "W" },                  /* Evil Wolf */
+    { "Dai", "FD", "F'" },                 /* Flying Dragon */
+    { "Dai", "I", "J" },                   /* Iron General */
+    { "Dai", "St", "U" },                  /* Stone General */
+    { "Dai", "VO", "V'" },                 /* Violent Ox */
+    { "Dai", "N", "Y" },                   /* Knight */
+    { "Tenjiku", "K", "K" },               /* King */
+    { "Tenjiku", "P", "P" },               /* Pawn */
+    { "Tenjiku", "L", "L" },               /* Lance */
+    { "Tenjiku", "S", "S" },               /* Silver General */
+    { "Tenjiku", "G", "G" },               /* Gold General */
+    { "Tenjiku", "C", "C" },               /* Copper General */
+    { "Tenjiku", "B", "B" },               /* Bishop */
+    { "Tenjiku", "R", "R" },               /* Rook */
+    { "Tenjiku", "BT", "T" },              /* Blind Tiger */
+    { "Tenjiku", "DH", "H" },              /* Dragon Horse */
+    { "Tenjiku", "DK", "D" },              /* Dragon King */
+    { "Tenjiku", "DE", "E" },              /* Drunk Elephant */
+    { "Tenjiku", "FL", "F" },              /* Ferocious Leopard */
+    { "Tenjiku", "FK", "Q" },              /* Free King */
+    { "Tenjiku", "N", "Y" },               /* Knight */
+    { "Tenjiku", "Ky", "O" },              /* Kylin */
+    { "Tenjiku", "Ph", "X" },              /* Phoenix */
+    { "Tenjiku", "Ln", "N" },              /* Lion */
+    { "Tenjiku", "RC", "A" },              /* Reverse Chariot */
+    { "Tenjiku", "SM", "M" },              /* Side Mover */
+    { "Tenjiku", "VM", "V" },              /* Vertical Mover */
+    { "Tenjiku", "CP", "P`" },             /* Crown Prince */
+    { "Tenjiku", "FO", "O`" },             /* Flying Ox */
+    { "Tenjiku", "HF", "F!" },             /* Horned Falcon */
+    { "Tenjiku", "SE", "E!" },             /* Soaring Eagle */
+    { "Tenjiku", "W", "W`" },              /* Whale */
+    { "Tenjiku", "WH", "H`" },             /* White Horse */
+    { "Tenjiku", "Dg", "D'" },             /* Dog */
+    { "Tenjiku", "FEg", "Q'" },            /* Free Eagle */
+    { "Tenjiku", "SSo", "S'" },            /* Side Soldier */
+    { "Tenjiku", "BGn", "B!" },            /* Bishop General */
+    { "Tenjiku", "RGn", "R!" },            /* Rook General */
+    { "Tenjiku", "LHk", "H!" },            /* Lion Hawk */
+    { "Tenjiku", "I", "J" },               /* Iron General */
+    { "Tenjiku", "VSo", "V'" },            /* Vertical Soldier */
+    { "Tenjiku", "ChS", "C!" },            /* Chariot Soldier */
+    { "Tenjiku", "WBf", "W!" },            /* Water Buffalo */
+    { "Tenjiku", "FiD", "D!" },            /* Fire Demon */
+    { "Tenjiku", "VGn", "V!" },            /* Vice General */
+    { "Tenjiku", "GGn", "Q!" },            /* Great General */
+    { "DaiDai", "K", "K" },                /* King */
+    { "DaiDai", "P", "P" },                /* Pawn */
+    { "DaiDai", "L", "L" },                /* Lance */
+    { "DaiDai", "S", "S" },                /* Silver General */
+    { "DaiDai", "G", "G" },                /* Gold General */
+    { "DaiDai", "C", "C" },                /* Copper General */
+    { "DaiDai", "B", "B" },                /* Bishop */
+    { "DaiDai", "R", "R" },                /* Rook */
+    { "DaiDai", "AB", "A'" },              /* Angry Boar */
+    { "DaiDai", "DH", "H" },               /* Dragon Horse */
+    { "DaiDai", "DK", "D" },               /* Dragon King */
+    { "DaiDai", "BM", "C~" },              /* Blind Monkey */
+    { "DaiDai", "FL", "F" },               /* Ferocious Leopard */
+    { "DaiDai", "FK", "Q" },               /* Free King */
+    { "DaiDai", "BD", "K~" },              /* Blue Dragon */
+    { "DaiDai", "Ky", "O" },               /* Kylin */
+    { "DaiDai", "Ph", "X" },               /* Phoenix */
+    { "DaiDai", "Ln", "N" },               /* Lion */
+    { "DaiDai", "RC", "A" },               /* Reverse Chariot */
+    { "DaiDai", "SM", "M" },               /* Side Mover */
+    { "DaiDai", "VM", "V" },               /* Vertical Mover */
+    { "DaiDai", "WB", "B'" },              /* Western Barbarian */
+    { "DaiDai", "CSw", "Z" },              /* Cat Sword */
+    { "DaiDai", "D", "D~" },               /* Dove */
+    { "DaiDai", "EB", "C'" },              /* Eastern Barbarian */
+    { "DaiDai", "EBa", "E~" },             /* Enchanted Badger */
+    { "DaiDai", "EF", "F~" },              /* Enchanted Fox */
+    { "DaiDai", "EW", "W" },               /* Evil Wolf */
+    { "DaiDai", "FCh", "G~" },             /* Side Chariot */
+    { "DaiDai", "FD", "F'" },              /* Flying Dragon */
+    { "DaiDai", "FH", "A~" },              /* Flying Horse */
+    { "DaiDai", "FEl", "N'" },             /* Fragrant Elephant */
+    { "DaiDai", "FDe", "U'" },             /* Free Demon */
+    { "DaiDai", "FTp", "P'" },             /* Free Tapir */
+    { "DaiDai", "GBd", "P~" },             /* Golden Bird */
+    { "DaiDai", "GD", "Q~" },              /* Great Dragon */
+    { "DaiDai", "HM", "Y!" },              /* Hook Mover */
+    { "DaiDai", "HD", "M~" },              /* Howling Dog */
+    { "DaiDai", "I", "J" },                /* Iron General */
+    { "DaiDai", "LCh", "L'" },             /* Left Chariot */
+    { "DaiDai", "LG", "L~" },              /* Left General */
+    { "DaiDai", "LD", "N!" },              /* Lion Dog */
+    { "DaiDai", "LGn", "J'" },             /* Long-Nosed Goblin */
+    { "DaiDai", "NK", "B~" },              /* Neighbouring King */
+    { "DaiDai", "NB", "H'" },              /* Northern Barbarian */
+    { "DaiDai", "OK", "K'" },              /* Old Kite Hawk */
+    { "DaiDai", "OR", "O!" },              /* Old Rat */
+    { "DaiDai", "PS", "M'" },              /* Poisonous Snake */
+    { "DaiDai", "PSt", "I~" },             /* Prancing Stag */
+    { "DaiDai", "RCh", "R'" },             /* Right Chariot */
+    { "DaiDai", "RG", "R~" },              /* Right General */
+    { "DaiDai", "RB", "X'" },              /* Rushing Bird */
+    { "DaiDai", "ST", "O~" },              /* Savage Tiger */
+    { "DaiDai", "SD", "T!" },              /* She-Devil */
+    { "DaiDai", "SB", "G'" },              /* Southern Barbarian */
+    { "DaiDai", "SMo", "H~" },             /* Square Mover */
+    { "DaiDai", "SBr", "Y'" },             /* Standard Bearer */
+    { "DaiDai", "St", "U" },               /* Stone General */
+    { "DaiDai", "VBe", "N~" },             /* Violent Bear */
+    { "DaiDai", "VO", "V'" },              /* Violent Ox */
+    { "DaiDai", "WBf", "W!" },             /* Water Buffalo */
+    { "DaiDai", "WE", "O'" },              /* White Elephant */
+    { "DaiDai", "WT", "J~" },              /* White Tiger */
+    { "DaiDai", "Wo", "W'" },              /* Wood General */
+    { "Maka", "K", "K" },                  /* King */
+    { "Maka", "P", "P" },                  /* Pawn */
+    { "Maka", "L", "L" },                  /* Lance */
+    { "Maka", "S", "S" },                  /* Silver General */
+    { "Maka", "G", "G" },                  /* Gold General */
+    { "Maka", "C", "C" },                  /* Copper General */
+    { "Maka", "B", "B" },                  /* Bishop */
+    { "Maka", "R", "R" },                  /* Rook */
+    { "Maka", "AB", "A'" },                /* Angry Boar */
+    { "Maka", "DH", "H" },                 /* Dragon Horse */
+    { "Maka", "DK", "D" },                 /* Dragon King */
+    { "Maka", "BB", "L!" },                /* Blind Bear */
+    { "Maka", "FL", "F" },                 /* Ferocious Leopard */
+    { "Maka", "FK", "Q" },                 /* Free King */
+    { "Maka", "BT", "T" },                 /* Blind Tiger */
+    { "Maka", "Ky", "O" },                 /* Kylin */
+    { "Maka", "Ph", "X" },                 /* Phoenix */
+    { "Maka", "Ln", "N" },                 /* Lion */
+    { "Maka", "RC", "A" },                 /* Reverse Chariot */
+    { "Maka", "SM", "M" },                 /* Side Mover */
+    { "Maka", "VM", "V" },                 /* Vertical Mover */
+    { "Maka", "BDe", "S!" },               /* Buddhist Devil */
+    { "Maka", "CSw", "Z" },                /* Cat Sword */
+    { "Maka", "Ca", "X!" },                /* Capricorn */
+    { "Maka", "CC", "K!" },                /* Chinese Cock */
+    { "Maka", "CS", "I!" },                /* Coiled Serpent */
+    { "Maka", "DSp", "G!" },               /* Dark Spirit */
+    { "Maka", "EW", "W" },                 /* Evil Wolf */
+    { "Maka", "DV", "A!" },                /* Deva */
+    { "Maka", "FD", "F'" },                /* Flying Dragon */
+    { "Maka", "Do", "U!" },                /* Donkey */
+    { "Maka", "DE", "E" },                 /* Drunk Elephant */
+    { "Maka", "Ea", "E'" },                /* Earth General */
+    { "Maka", "GB", "I" },                 /* Go-Between */
+    { "Maka", "GG", "R!" },                /* Guardian of the Gods */
+    { "Maka", "N", "Y" },                  /* Knight */
+    { "Maka", "HM", "Y!" },                /* Hook Mover */
+    { "Maka", "OM", "M!" },                /* Old Monkey */
+    { "Maka", "I", "J" },                  /* Iron General */
+    { "Maka", "LCh", "L'" },               /* Left Chariot */
+    { "Maka", "RD", "J!" },                /* Reclining Dragon */
+    { "Maka", "LD", "N!" },                /* Lion Dog */
+    { "Maka", "SF", "Z!" },                /* Side Flyer */
+    { "Maka", "T", "T'" },                 /* Tile General */
+    { "Maka", "Wr", "P!" },                /* Wrestler */
+    { "Maka", "RCh", "R'" },               /* Right Chariot */
+    { "Maka", "SD", "T!" },                /* She-Devil */
+    { "Maka", "St", "U" },                 /* Stone General */
+    { "Maka", "VO", "V'" },                /* Violent Ox */
+    { "Maka", "OR", "O!" },                /* Old Rat */
+    { "Maka", "E", "E`" },                 /* Emperor */
+    { "Maka", "GBd", "P~" },               /* Golden Bird */
+    { "Maka", "GD", "Q~" },                /* Great Dragon */
+    { "Maka", "Pr", "P`" },                /* Prince */
+    { "Tai", "E", "E`" },                  /* Emperor */
+    { "Tai", "P", "P" },                   /* Pawn */
+    { "Tai", "L", "L" },                   /* Lance */
+    { "Tai", "S", "S" },                   /* Silver General */
+    { "Tai", "G", "G" },                   /* Gold General */
+    { "Tai", "C", "C" },                   /* Copper General */
+    { "Tai", "B", "B" },                   /* Bishop */
+    { "Tai", "R", "R" },                   /* Rook */
+    { "Tai", "AB", "A'" },                 /* Angry Boar */
+    { "Tai", "DH", "H" },                  /* Dragon Horse */
+    { "Tai", "DK", "D" },                  /* Dragon King */
+    { "Tai", "BB", "L!" },                 /* Blind Bear */
+    { "Tai", "FL", "F" },                  /* Ferocious Leopard */
+    { "Tai", "FK", "Q" },                  /* Free King */
+    { "Tai", "BT", "T" },                  /* Blind Tiger */
+    { "Tai", "Ky", "O" },                  /* Kylin */
+    { "Tai", "Ph", "X" },                  /* Phoenix */
+    { "Tai", "Ln", "N" },                  /* Lion */
+    { "Tai", "RC", "A" },                  /* Reverse Chariot */
+    { "Tai", "SM", "M" },                  /* Side Mover */
+    { "Tai", "VM", "V" },                  /* Vertical Mover */
+    { "Tai", "BDe", "S!" },                /* Buddhist Devil */
+    { "Tai", "CSw", "Z" },                 /* Cat Sword */
+    { "Tai", "Ca", "X!" },                 /* Capricorn */
+    { "Tai", "CC", "K!" },                 /* Chinese Cock */
+    { "Tai", "CS", "I!" },                 /* Coiled Serpent */
+    { "Tai", "DSp", "G!" },                /* Dark Spirit */
+    { "Tai", "EW", "W" },                  /* Evil Wolf */
+    { "Tai", "DV", "A!" },                 /* Deva */
+    { "Tai", "FD", "F'" },                 /* Flying Dragon */
+    { "Tai", "Do", "U!" },                 /* Donkey */
+    { "Tai", "DE", "E" },                  /* Drunk Elephant */
+    { "Tai", "Ea", "E'" },                 /* Earth General */
+    { "Tai", "GB", "I" },                  /* Go-Between */
+    { "Tai", "GG", "R!" },                 /* Guardian of the Gods */
+    { "Tai", "N", "Y" },                   /* Knight */
+    { "Tai", "HM", "Y!" },                 /* Hook Mover */
+    { "Tai", "OM", "M!" },                 /* Old Monkey */
+    { "Tai", "I", "J" },                   /* Iron General */
+    { "Tai", "LCh", "L'" },                /* Left Chariot */
+    { "Tai", "RD", "J!" },                 /* Reclining Dragon */
+    { "Tai", "LD", "N!" },                 /* Lion Dog */
+    { "Tai", "BD", "K~" },                 /* Blue Dragon */
+    { "Tai", "T", "T'" },                  /* Tile General */
+    { "Tai", "Wr", "P!" },                 /* Wrestler */
+    { "Tai", "RCh", "R'" },                /* Right Chariot */
+    { "Tai", "SD", "T!" },                 /* She-Devil */
+    { "Tai", "St", "U" },                  /* Stone General */
+    { "Tai", "VO", "V'" },                 /* Violent Ox */
+    { "Tai", "OR", "O!" },                 /* Old Rat */
+    { "Tai", "BM", "C~" },                 /* Blind Monkey */
+    { "Tai", "CP", "P`" },                 /* Crown Prince */
+    { "Tai", "D", "D~" },                  /* Dove */
+    { "Tai", "EB", "C'" },                 /* Eastern Barbarian */
+    { "Tai", "EBa", "E~" },                /* Enchanted Badger */
+    { "Tai", "FH", "A~" },                 /* Flying Horse */
+    { "Tai", "FDe", "U'" },                /* Free Demon */
+    { "Tai", "FTp", "P'" },                /* Free Tapir */
+    { "Tai", "GBd", "P~" },                /* Golden Bird */
+    { "Tai", "GD", "Q~" },                 /* Great Dragon */
+    { "Tai", "HD", "M~" },                 /* Howling Dog */
+    { "Tai", "LG", "L~" },                 /* Left General */
+    { "Tai", "RG", "R~" },                 /* Right General */
+    { "Tai", "LGn", "J'" },                /* Long-Nosed Goblin */
+    { "Tai", "NK", "B~" },                 /* Neighbouring King */
+    { "Tai", "NB", "H'" },                 /* Northern Barbarian */
+    { "Tai", "OK", "K'" },                 /* Old Kite Hawk */
+    { "Tai", "RB", "X'" },                 /* Rushing Bird */
+    { "Tai", "SB", "G'" },                 /* Southern Barbarian */
+    { "Tai", "SBr", "Y'" },                /* Standard Bearer */
+    { "Tai", "WBf", "W!" },                /* Water Buffalo */
+    { "Tai", "WB", "B'" },                 /* Western Barbarian */
+    { "Tai", "W", "W`" },                  /* Whale */
+    { "Tai", "WE", "O'" },                 /* White Elephant */
+    { "Tai", "WH", "H`" },                 /* White Horse */
+    { "Tai", "WT", "J~" },                 /* White Tiger */
+    { "Tai", "Wo", "W'" },                 /* Wood General */
+    { "Tai", "FE", "Y~" },                 /* Fierce Eagle */
+    { "Tai", "FO", "O`" },                 /* Flying Ox */
+    { "Tai", "GDe", "S~" },                /* Golden Deer */
+    { "Tai", "HF", "F!" },                 /* Horned Falcon */
+    { "Tai", "PC", "X~" },                 /* Peacock */
+    { "Tai", "PS", "M'" },                 /* Poisonous Snake */
+    { "Tai", "PSt", "I~" },                /* Prancing Stag */
+    { "Tai", "RS", "Z'" },                 /* Ramshead Soldier */
+    { "Tai", "SDr", "Z~" },                /* Side Dragon */
+    { "Tai", "SCh", "G~" },                /* Sideways Chariot */
+    { "Tai", "SDe", "T~" },                /* Silver Demon */
+    { "Tai", "SE", "E!" },                 /* Soaring Eagle */
+    { "Tai", "So", "W~" },                 /* Soldier */
+    { "Tai", "TS", "V~" },                 /* Turtle-Snake */
+    { "Tai", "VS", "U~" },                 /* Vermillion Sparrow */
+    { "Tai", "VBe", "N~" },                /* Violent Bear */
+    { "Tai", "FEl", "N'" },                /* Fragrant Elephant */
+    { "Tai", "SMo", "H~" },                /* Square Mover */
+};
+
+typedef struct { char code[CODE_MAX]; int upper; } FenCell;   /* code[0] == 0: empty square */
+
+static char codeOf[NPIECES][CODE_MAX];   /* piece type -> the GUI's code for it */
+static struct { char code[CODE_MAX]; int piece; } codeMap[2 * NPIECES];
+static int  codeMapN;
+static int  codeUpperSign;               /* ShogiVar sign of a piece the GUI writes UPPER case */
+static char codeErr[160];                /* why the pairing failed, or "" */
+static FenCell fenGrid[SZX][SZY];
+
+/* Read one piece code at s[*i]: an optional '+' (promoted), a letter, then any marks the GUI
+ * hangs off it. Stored upper case -- the case only says which side -- and reported in *upper. */
+static int scanCode(const char *s, int *i, char *out, int *upper)
+{
+    int n = 0;
+    if (s[*i] == '+') out[n++] = s[(*i)++];
+    if (!isalpha((unsigned char)s[*i])) return 0;
+    *upper = isupper((unsigned char)s[*i]) != 0;
+    out[n++] = (char)toupper((unsigned char)s[*i]);
+    (*i)++;
+    while (s[*i] && strchr("!'`~", s[*i]) && n < CODE_MAX - 1) out[n++] = s[(*i)++];
+    out[n] = '\0';
+    return 1;
+}
+
+/* Parse a FEN's placement field into fenGrid. On success *end (when given) points at the first
+ * character after it -- the hand, the side to move, or the end of the string. */
+static int parsePlacement(const char *fen, const char **end, char *err, size_t cap)
+{
+    int i = 0, f = 1, r = 1;
+    memset(fenGrid, 0, sizeof fenGrid);
+    for (;;) {
+        char c = fen[i];
+        if (c == '\0' || c == ' ' || c == '[') break;
+        if (c == '/') {
+            if (f != BoardSizeX + 1) { snprintf(err, cap, "rank %d has %d squares, not %d", r, f - 1, BoardSizeX); return 0; }
+            if (++r > BoardSizeY) { snprintf(err, cap, "more ranks than the board's %d", BoardSizeY); return 0; }
+            f = 1; i++; continue;
+        }
+        if (isdigit((unsigned char)c)) {
+            int n = 0;
+            while (isdigit((unsigned char)fen[i])) n = n * 10 + (fen[i++] - '0');
+            if (n <= 0) { snprintf(err, cap, "a run of 0 empty squares on rank %d", r); return 0; }
+            f += n;
+            if (f > BoardSizeX + 1) { snprintf(err, cap, "rank %d runs past the board's %d files", r, BoardSizeX); return 0; }
+            continue;
+        }
+        {
+            char code[CODE_MAX];
+            int upper = 0;
+            if (!scanCode(fen, &i, code, &upper)) { snprintf(err, cap, "unreadable character '%c'", c); return 0; }
+            if (f > BoardSizeX) { snprintf(err, cap, "rank %d runs past the board's %d files", r, BoardSizeX); return 0; }
+            strcpy(fenGrid[f][r].code, code);
+            fenGrid[f][r].upper = upper;
+            f++;
+        }
+    }
+    if (f != BoardSizeX + 1) { snprintf(err, cap, "rank %d has %d squares, not %d", r, f - 1, BoardSizeX); return 0; }
+    if (r != BoardSizeY)     { snprintf(err, cap, "%d ranks, not the board's %d", r, BoardSizeY); return 0; }
+    if (end) *end = fen + i;
+    return 1;
+}
+
+static int findCode(const char *code)
+{
+    int i;
+    for (i = 0; i < codeMapN; i++) if (!strcmp(codeMap[i].code, code)) return codeMap[i].piece;
+    return 0;
+}
+
+static int addCode(const char *code, int piece, char *err, size_t cap)
+{
+    int was = findCode(code);
+    if (was) {
+        if (was == piece) return 1;
+        snprintf(err, cap, "the GUI writes both %s and %s \"%s\"", Pieces[was].Name, Pieces[piece].Name, code);
+        return 0;
+    }
+    if (codeMapN >= (int)(sizeof codeMap / sizeof codeMap[0])) { snprintf(err, cap, "too many piece letters"); return 0; }
+    strcpy(codeMap[codeMapN].code, code);
+    codeMap[codeMapN].piece = piece;
+    codeMapN++;
+    if (!codeOf[piece][0]) strcpy(codeOf[piece], code);
+    return 1;
+}
+
+/* Build this variant's letter map from PIECE_CODES, then extend it with the promoted forms the
+ * GUI writes "+<base>". A piece the table does not cover simply has no letter: a position holding
+ * one cannot be set, and setPosition says which piece it was rather than guessing. */
+static void learnCodes(void)
+{
+    int i, n;
+    codeMapN = 0; codeUpperSign = 1; codeErr[0] = '\0';
+    memset(codeOf, 0, sizeof codeOf);
+    for (i = 0; i < (int)(sizeof PIECE_CODES / sizeof PIECE_CODES[0]); i++) {
+        int p, chosen = 0;
+        if (strcmp(PIECE_CODES[i].choice, Choice)) continue;
+        /* Tenjiku (and the other big boards) file some pieces TWICE -- once as themselves, once
+         * as what another piece promotes into -- and the two are not interchangeable: they carry
+         * different powers, so reading a letter as the wrong twin changes the moves. The letter
+         * means the piece that stands on the opening board; its twin is reached through "+base".
+         * Both still get the letter for WRITING, so either can be written out. */
+        for (p = 1; p < NPIECES; p++) {
+            int f, r;
+            if (!Pieces[p].Name || !Pieces[p].Name[0]) continue;
+            if (strcmp(Pieces[p].sname, PIECE_CODES[i].sname)) continue;
+            if (!codeOf[p][0]) strcpy(codeOf[p], PIECE_CODES[i].code);
+            if (chosen) continue;
+            for (r = 1; r <= BoardSizeY && !chosen; r++)
+                for (f = 1; f <= BoardSizeX && !chosen; f++)
+                    if (abs(Squares[f][r]) == p) chosen = p;
+        }
+        if (!chosen)                      /* not on the board: the lowest-numbered of that name */
+            for (p = 1; p < NPIECES && !chosen; p++)
+                if (Pieces[p].Name && Pieces[p].Name[0] && !strcmp(Pieces[p].sname, PIECE_CODES[i].sname))
+                    chosen = p;
+        if (chosen) {
+            addCode(PIECE_CODES[i].code, chosen, codeErr, sizeof codeErr);
+            codeErr[0] = '\0';            /* a second piece of that name is not a fault */
+        }
+    }
+    n = codeMapN;                          /* the promoted forms, which the table does not list */
+    for (i = 0; i < n; i++) {
+        int q = Pieces[codeMap[i].piece].Promotes;
+        char promoted[CODE_MAX];
+        if (q <= 0 || q >= NPIECES || codeMap[i].code[0] == '+') continue;
+        if (strlen(codeMap[i].code) + 2 > CODE_MAX) continue;
+        promoted[0] = '+';
+        strcpy(promoted + 1, codeMap[i].code);
+        if (!addCode(promoted, q, codeErr, sizeof codeErr)) codeErr[0] = '\0';
+    }
+    if (!codeMapN) snprintf(codeErr, sizeof codeErr, "no piece letters are on file for %s", Choice);
+}
+
+/* The piece the GUI means by a letter in the hand. Those are the drop labels -- the letters it
+ * spells a drop with -- so ask the drop table first, then the board letters. */
+static int handPiece(char letter)
+{
+    int i;
+    unsigned char c = (unsigned char)toupper((unsigned char)letter);
+    if (c < sizeof dropAlias && dropAlias[c]) c = (unsigned char)dropAlias[c];
+    for (i = 1; i <= Capture; i++) {
+        int p = abs(CapRef[i]);
+        if (p > 0 && p < NPIECES && dropLetter[p] == (char)c) return p;
+    }
+    for (i = 0; i < codeMapN; i++)
+        if (codeMap[i].code[0] == (char)c && codeMap[i].code[1] == '\0') return codeMap[i].piece;
+    return 0;
+}
+
+/* Install a position: "<placement>[<hand>] <side> ...". Nothing is touched until the whole
+ * string has been read and every letter in it recognised, so a FEN the engine cannot make
+ * sense of leaves the game exactly as it was. */
+static int setPosition(const char *fen, char *err, size_t cap)
+{
+    static INT tmp[SZX][SZY];
+    int hand[2 * 30];
+    const char *p = NULL;
+    int f, r, i, count, sideSign;
+
+    if (!gameActive)  { snprintf(err, cap, "no game is set up"); return 0; }
+    if (codeErr[0])   { snprintf(err, cap, "%s", codeErr); return 0; }
+    if (!parsePlacement(fen, &p, err, cap)) return 0;
+
+    memset(tmp, 0, sizeof tmp);
+    for (r = 1; r <= BoardSizeY; r++)
+        for (f = 1; f <= BoardSizeX; f++) {
+            int id;
+            if (!fenGrid[f][r].code[0]) continue;
+            id = findCode(fenGrid[f][r].code);
+            if (!id) { snprintf(err, cap, "\"%s\" is not a piece of %s", fenGrid[f][r].code, Choice); return 0; }
+            tmp[f][r] = ((fenGrid[f][r].upper ? codeUpperSign : -codeUpperSign) > 0) ? id : -id;
+        }
+
+    memset(hand, 0, sizeof hand);
+    while (*p == ' ') p++;
+    if (*p == '[') {                    /* pieces in hand, upper case for the GUI's near side */
+        for (p++; *p && *p != ']'; p++) {
+            int piece, idx = 0, blk;
+            if (!isalpha((unsigned char)*p)) continue;
+            piece = handPiece(*p);
+            if (!piece) { snprintf(err, cap, "no piece in hand is written \"%c\"", *p); return 0; }
+            for (i = 1; i <= Capture; i++) if (abs(CapRef[i]) == piece) { idx = i; break; }
+            if (!idx) { snprintf(err, cap, "%s is not a piece that can be held", Pieces[piece].Name); return 0; }
+            blk = ((isupper((unsigned char)*p) ? codeUpperSign : -codeUpperSign) > 0) ? 0 : Capture;
+            hand[blk + idx]++;
+        }
+        if (*p != ']') { snprintf(err, cap, "the hand is never closed with ]"); return 0; }
+        p++;
+    }
+    while (*p == ' ') p++;
+    if (tolower((unsigned char)*p) != 'w' && tolower((unsigned char)*p) != 'b') {
+        snprintf(err, cap, "no side to move"); return 0;
+    }
+    sideSign = (tolower((unsigned char)*p) == 'w') ? codeUpperSign : -codeUpperSign;
+
+    /* Nothing can fail from here on. */
+    memcpy(Squares, tmp, sizeof Squares);
+    /* The backend reaches a square's picture through Grafix[][], and the game loader numbers
+     * those in the order it fills the squares (backend.c:5247). Number them the same way: an
+     * index it never handed out is a wild subscript the first time that piece moves. (Which
+     * picture each one holds is the front end's business, and this one draws nothing.) */
+    count = 0;
+    for (r = 1; r <= BoardSizeY; r++)
+        for (f = 1; f <= BoardSizeX; f++) {
+            Grafix[f][r] = -1;
+            if (!Squares[f][r]) continue;
+            Board.showpic[count].Visible = True;
+            Grafix[f][r] = count++;
+        }
+    for (i = count; i < NSQUARES; i++) Board.showpic[i].Visible = False;
+
+    for (i = 1; i <= Capture * 2; i++) InHand[i] = hand[i];
+    strcpy(Turn, sideSign > 0 ? "Black" : "White");
+
+    /* A position arrives without its history: the move list, the clocks and the lion-trade
+     * flags all start again from here, and whatever the last game ended in is cleared. */
+    TurnCount = 0; MoveCount = 0; EndTurn = 0;
+    GameOver = 0; Mate = 0; Taken = 0; Checked = 0; NoPro = 0; Dropped = 0;
+    LionPiece = -1; WhiteLion = 0; BlackLion = 0;
+    SetKings();                          /* king / prince / emperor bookkeeping from the board */
+    buildCache();
+    return 1;
+}
+
+/* The position as the GUI writes it. The inverse of setPosition: `fen` prints it, and the
+ * tests compare it against the GUI's own string to prove the letters we learned are its. */
+static void fmtPosition(char *out, size_t cap)
+{
+    int f, r, i, n = 0, empty;
+    out[0] = '\0';
+    for (r = 1; r <= BoardSizeY; r++) {
+        empty = 0;
+        for (f = 1; f <= BoardSizeX; f++) {
+            int p = Squares[f][r];
+            const char *code = p ? codeOf[abs(p)] : NULL;
+            char buf[CODE_MAX + 2];
+            if (!p) { empty++; continue; }
+            if (empty) { n += snprintf(out + n, cap - n, "%d", empty); empty = 0; }
+            if (!code || !code[0]) { n += snprintf(out + n, cap - n, "?"); continue; }
+            snprintf(buf, sizeof buf, "%s", code);
+            if (((p > 0) ? 1 : -1) != codeUpperSign)            /* the GUI's far side is lower case */
+                for (i = 0; buf[i]; i++) buf[i] = (char)tolower((unsigned char)buf[i]);
+            n += snprintf(out + n, cap - n, "%s", buf);
+        }
+        if (empty) n += snprintf(out + n, cap - n, "%d", empty);
+        if (r < BoardSizeY) n += snprintf(out + n, cap - n, "/");
+    }
+    if (Drop == 1) {                      /* pieces in hand, the GUI's near side first */
+        n += snprintf(out + n, cap - n, "[");
+        for (i = 1; i <= Capture * 2; i++) {
+            int p = abs(CapRef[i]), k;
+            int sign = (i <= Capture) ? 1 : -1;
+            char c = (p > 0 && p < NPIECES) ? dropLetter[p] : '?';
+            if (sign != codeUpperSign) c = (char)tolower((unsigned char)c);
+            for (k = 0; k < InHand[i]; k++) n += snprintf(out + n, cap - n, "%c", c);
+        }
+        n += snprintf(out + n, cap - n, "]");
+    }
+    snprintf(out + n, cap - n, " %c", (!strcmp(Turn, "Black") ? (codeUpperSign > 0 ? 'w' : 'b')
+                                                              : (codeUpperSign > 0 ? 'b' : 'w')));
+}
+
+/* ---- thinking lines ("post") ----------------------------------------------------------
+ *
+ * CECP's thinking line is "<depth> <score> <time> <nodes> <pv>", and it is where a GUI reads
+ * an engine's opinion of a position: an analysis window that gets a move and no line has a
+ * move and no evaluation.
+ *
+ * The score is NOT ShogiVar's own running tally. That tally (FinalTally/BestScore in
+ * LookAhead) is in units of its own, counts king safety as well as material, is only filled
+ * in at all when Level > 1, and reads the wrong way round -- the search keeps the LOWEST one.
+ * Reporting it would put a number in the GUI that nobody can check, and an inverted score
+ * marks every good move as a blunder. What is reported instead is the MATERIAL standing on
+ * the board once the engine's move has been played, from the point of view of the side that
+ * was to move, using ShogiVar's own piece values with a Pawn worth 100. Pieces in hand count
+ * at face value. It is a plain number with a plain meaning, and it moves when material does,
+ * which is what the mistake marks in an analysis window are measuring.
+ *
+ * A move that ends the game is reported as CECP's mate score, +-(100000 + N).
+ */
+
+static int postOn = 0;
+
+/* Material in centipawns from `forBlack`'s point of view. ShogiVar values a Pawn at 1 in
+ * every variant, so one unit is one hundredth of the scale a GUI expects. */
+static long materialCp(int forBlack)
+{
+    long units = 0;
+    int f, r, i, pawn = 0;
+    for (r = 1; r <= BoardSizeY; r++)
+        for (f = 1; f <= BoardSizeX; f++) {
+            int p = Squares[f][r];
+            /* Kings are not material. ShogiVar values one at a thousand Pawns (piece 1 in every
+             * variant), so counting it would put a bare-king position past CECP's +-100000, the
+             * range that means MATE -- the GUI would read a won game as "mate in 1400". */
+            if (!p || abs(p) == 1) continue;
+            units += (((p > 0) == (forBlack != 0)) ? 1 : -1) * (long)Pieces[abs(p)].Value;
+        }
+    if (Drop == 1)
+        for (i = 1; i <= Capture * 2; i++) {
+            int p = abs(CapRef[i]);
+            if (p <= 0 || p >= NPIECES || InHand[i] <= 0) continue;
+            units += (((i <= Capture) == (forBlack != 0)) ? 1 : -1)
+                     * (long)Pieces[p].Value * InHand[i];
+        }
+    for (i = 1; i < NPIECES; i++)            /* the Pawn is the unit; 1 in every variant */
+        if (Pieces[i].Name && !strcmp(Pieces[i].Name, "Pawn")) { pawn = Pieces[i].Value; break; }
+    if (pawn <= 0) pawn = 1;
+    return units * 100 / pawn;
+}
+
+/* What the thinking line reports for the side that has just moved: the material it stands to
+ * have, or CECP's mate score when the move ended the game (the loser is the other side, so a
+ * game that is over here was won by the mover). */
+static long thinkScore(const char *mover)
+{
+    if (GameOver) return 100000 + 1;
+    return materialCp(!strcmp(mover, "Black"));
+}
+
+/* One thinking line for the move just played by `mover`, who has since handed the turn over. */
+static void sendThinking(const char *mover, const char *pv, clock_t started)
+{
+    long score;
+    int centis = (int)((clock() - started) * 100 / CLOCKS_PER_SEC);
+    if (!postOn) return;
+    score = thinkScore(mover);
+    /* depth is the search level in force; "nodes" is the number of moves it had to choose
+     * between, which is what this engine can honestly count */
+    printf("%d %ld %d %d %s\n", Level > 0 ? Level : 1, score, centis < 0 ? 0 : centis, cacheN, pv);
+    fflush(stdout);
 }
 
 /* ---- CECP feature line ---- */
@@ -790,7 +1574,7 @@ static void sendFeatures(void)
     for (i = 0; i < NVARIANTS; i++)      /* advertise all 17 variants */
         { printf("%s%s", first ? "" : ",", VARIANTS[i].xname); first = 0; }
     printf("\" ");
-    printf("usermove=1 ping=1 setboard=0 sigint=0 sigterm=0 colors=0 draw=0 analyze=0 san=0 debug=1 done=1\n");
+    printf("usermove=1 ping=1 setboard=1 sigint=0 sigterm=0 colors=0 draw=0 analyze=0 san=0 debug=1 done=1\n");
     fflush(stdout);
 }
 
@@ -850,6 +1634,48 @@ int main(void)
             continue;
         }
 
+        if (startsWith(line, "setboard")) {
+            const char *f = line + 8;
+            char err[192];
+            while (*f == ' ') f++;
+            if (!setPosition(f, err, sizeof err)) printf("Error (%s): setboard %s\n", err, f);
+            fflush(stdout);
+            continue;
+        }
+
+        if (!strcmp(line, "fen")) {    /* engine debug extension (XBoard never sends it) */
+            char buf[2048];
+            if (!gameActive) { printf("# no game\n"); fflush(stdout); continue; }
+            if (codeErr[0]) { printf("# no GUI letters: %s\n", codeErr); fflush(stdout); continue; }
+            fmtPosition(buf, sizeof buf);
+            printf("# fen %s\n", buf);
+            fflush(stdout);
+            continue;
+        }
+
+        if (!strcmp(line, "squares")) { /* engine debug extension (XBoard never sends it) */
+            int f, r, first = 1;
+            if (!gameActive) { printf("# no game\n"); fflush(stdout); continue; }
+            printf("# squares ");
+            for (r = 1; r <= BoardSizeY; r++)
+                for (f = 1; f <= BoardSizeX; f++)
+                    if (Squares[f][r]) { printf("%s%d", first ? "" : ",", Squares[f][r]); first = 0; }
+            printf("\n"); fflush(stdout);
+            continue;
+        }
+
+        if (!strcmp(line, "pieces")) { /* engine debug extension (XBoard never sends it) */
+            int p;
+            if (!gameActive) { printf("# no game\n"); fflush(stdout); continue; }
+            for (p = 1; p < PieceNum / 2 + 1 && p < NPIECES; p++) {
+                if (!Pieces[p].Name || !Pieces[p].Name[0]) continue;
+                printf("# piece %d|%s|%s|%d|%s|%d\n", p, Pieces[p].sname, Pieces[p].Name,
+                       Pieces[p].Promotes, codeOf[p][0] ? codeOf[p] : "-", Pieces[p].Value);
+            }
+            fflush(stdout);
+            continue;
+        }
+
         if (!strcmp(line, "dump")) {   /* engine debug extension (XBoard never sends it) */
             /* Occupancy as a FEN-style string, top rank first, upper case for the side that moves
              * first - which is Black here and White to a GUI that names the near side White. Only
@@ -873,10 +1699,13 @@ int main(void)
             continue;
         }
 
+        if (!strcmp(line, "post"))   { postOn = 1; continue; }
+        if (!strcmp(line, "nopost")) { postOn = 0; continue; }
+
         /* ignorable session/clock/option commands */
         if (startsWith(line, "level") || startsWith(line, "st") || startsWith(line, "sd") ||
             startsWith(line, "time")  || startsWith(line, "otim") || startsWith(line, "result") ||
-            startsWith(line, "post")  || startsWith(line, "nopost") || startsWith(line, "hard") ||
+            startsWith(line, "hard") ||
             startsWith(line, "easy")  || startsWith(line, "random") || startsWith(line, "computer") ||
             startsWith(line, "name")  || startsWith(line, "rating") || startsWith(line, "ics") ||
             startsWith(line, "cores") || startsWith(line, "memory") || startsWith(line, "?"))
